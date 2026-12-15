@@ -77,3 +77,11 @@ wget -f https://raw.githubusercontent.com/a1509658268-cmyk/gtnh-plasma/main/inst
 [网络接口源码](https://github.com/GTNewHorizons/OpenComputers/blob/1.12.71-GTNH/src/main/scala/li/cil/oc/integration/appeng/NetworkControl.scala) · [混合配方源码](https://github.com/GTNewHorizons/GT5-Unofficial/blob/5.09.54.277/src/main/java/gregtech/loaders/postload/recipes/TranscendentPlasmaMixerRecipes.java)
 
 在项目目录使用 Lua 5.2 执行 `lua test.lua`。测试使用模拟组件和内存文件系统，验证调度和字符布局。真实服务器权限、字体、配方以及压缩聚变回流需在游戏内验证。
+
+## 取消等离子体订单
+
+点“取消等离子单”会先暂停自动并保存，预览当前网络中最终产物属于 01–16 的任务数。确认后按处理器逐个复核并发出取消请求，包含其他玩家在同网下的同类任务。不会依据中间材料取消。没有合成监控器或无法读取最终产物的任务会跳过，请到 AE 合成状态页核对。取消后保持暂停，已送入机器的原料不一定能退回。待核对的旧标记需确认任务已结束再解锁。
+
+## 全部达标后自动升限
+
+默认关闭。点底部“增量”和“封顶”分别设置单轮增加量和每种流体的最高目标，再点“升限关”切换到“升限开”。默认每轮加 10M、封顶 1G，可按需求修改。自动运行时，全部已启用项目均达到各自下限、没有未决订单、没有这些项目的在制任务且网络正常时，逐项提高下限，最多每 60 秒提高一轮。停用项不变，已有下限高于封顶时不会降低。每单数量、优先级和并行数不变。若只开启了铁，铁达标后也会独自升限，请先检查各卡片的启停状态。
