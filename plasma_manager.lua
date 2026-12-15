@@ -88,6 +88,7 @@ local function addRule(name, label, minimum, batch, enabled)
 end
 
 local allCPUs=true
+local grow,increment,ceiling,nextRaise=false,10000000,1000000000,0
 local function loadConfig()
   local path = CONFIG
   if not filesystem.exists(path) and filesystem.exists(path .. '.bak') then path = path .. '.bak' end
@@ -103,7 +104,11 @@ local function loadConfig()
     if id then pending[id] = true end
     limit = math.min(64, math.max(1, tonumber(line:match('^#limit=(%d+)$')) or limit))
     if line=='#auto=1' then notice='已升级并行保护，自动暂停，请核对旧单' end
-    if line=='#guardAuto=1' then running=true end
+    if line=='#guardAuto=1' then notice='升级后已暂停，请核对旧单' end
+    if line=='#run8=1' then running=true end
+    if line=='#grow=1' then grow=true end
+    increment=tonumber(line:match('^#step=(%d+)$')) or increment
+    ceiling=tonumber(line:match('^#cap=(%d+)$')) or ceiling
     if line=='#scope=plasma' then allCPUs=false end
     local address = line:match('^#me=([%w-]+)$')
     if address then chosenAddress = address end
@@ -121,7 +126,8 @@ local function saveConfig()
   if not file then return nil, err end
   local ok = true
   if chosenAddress then ok, err = file:write('#me=' .. chosenAddress .. '\n') end
-  if ok then ok, err = file:write('#limit='..limit..'\n#guardAuto='..(running and 1 or 0)..'\n#scope='..(allCPUs and 'all' or 'plasma')..'\n') end
+  if ok then ok, err = file:write('#limit='..limit..'\n#run8='..(running and 1 or 0)..'\n#scope='..(allCPUs and 'all' or 'plasma')..'\n') end
+  if ok then ok,err=file:write(string.format('#grow=%d\n#step=%.0f\n#cap=%.0f\n',grow and 1 or 0,increment,ceiling)) end
   if ok then
     for _, rule in ipairs(rules) do
       local label = rule.label:gsub('[\t\r\n]', ' ')
@@ -425,9 +431,68 @@ local function submit(me,r,automatic)
     return
   end
   r.handle,r.issue=h,'已提交'
-  notice=r.label..'已下单 '..formatAmount(amount)..' 升'
+  notice=(automatic and '自动' or '手动')..r.label..'下单 '..formatAmount(amount)..' 升  库存 '..formatAmount(r.stock)..' / '..formatAmount(r.minimum)
 end
 
+-- 只有所有启用项已达标且没有未决任务时，才提高下一轮目标。
+local function raiseTargets(now)
+  if not grow or not running or edit or confirm or now<nextRaise or next(pending)
+      or increment<=0 or ceiling<=0 or not snapshot then return end
+  local changes={}
+  for _,r in ipairs(rules) do
+    if r.enabled then
+      if not r.stock or r.minimum<=0 or r.stock<r.minimum or r.external then return end
+      if r.minimum<ceiling then changes[r]=r.minimum end
+    end
+  end
+  if not next(changes) then return end
+  for r,old in pairs(changes) do r.minimum=math.min(ceiling,old+increment) end
+  if not writeConfig() then
+    for r,old in pairs(changes) do r.minimum=old end
+    return
+  end
+  nextRaise=now+60
+  notice='全部达标，已提高库存下限，本轮增加至多 '..formatAmount(increment)..' 升'
+end
+
+-- 取消只看最终输出。中间产物和待生产清单都不能证明订单目标。
+local function previewCancel()
+  running=false
+  manual=nil
+  if not writeConfig() then return end
+  local ok,list=pcall(function() return assert(findME()).getCpus() end)
+  if not ok or type(list)~='table' then notice='自动已暂停，读取处理器失败';return end
+  local targets,unknown={},0
+  for _,entry in pairs(list) do
+    if entry.busy then
+      local valid,out=pcall(function() return entry.cpu.finalOutput() end)
+      if not valid or type(out)~='table' or not out.name then unknown=unknown+1
+      elseif byName[out.name] and byName[out.name].index then
+        targets[#targets+1]={cpu=entry.cpu,id=out.name}
+      end
+    end
+  end
+  if #targets==0 then
+    notice='已暂停，可确认的目标订单为零，无法识别 '..unknown..' 单'
+    return
+  end
+  confirm={targets=targets,unknown=unknown}
+end
+
+local function cancelTargets(plan)
+  local n=0
+  for _,t in ipairs(plan.targets) do
+    local ok,done=pcall(function()
+      if not t.cpu.isBusy() then return false end
+      local output=t.cpu.finalOutput()
+      if not output or output.name~=t.id then return false end
+      return t.cpu.cancel()
+    end)
+    if ok and done then n=n+1 end
+  end
+  notice='已发取消请求 '..n..' 单，跳过 '..(#plan.targets-n+plan.unknown)..' 单，自动已暂停'
+  nextPoll=0
+end
 local function poll()
   changed=true
   local once=manual
@@ -484,6 +549,7 @@ local function poll()
       end
     end
   end
+  if jobs and not once then raiseTargets(now) end
   if (dirty or saveFailed) and not writeConfig() then return end
   if edit or confirm then return end
   if not jobs then notice=processors;return end
@@ -559,7 +625,7 @@ local function change(r,k,v)
   if writeConfig() then notice='参数已保存' end
 end
 
-local titles={allMin='全体下限',allBatch='全体每单',minimum='库存下限',batch='单次下单量',priority='优先级',limit='最大并行数'}
+local titles={increment='每轮增加',ceiling='目标封顶',allMin='全体下限',allBatch='全体每单',minimum='库存下限',batch='单次下单量',priority='优先级',limit='最大并行数'}
 local function accept()
   local n=parseAmount(edit.text)
   local k=edit.key
@@ -568,6 +634,12 @@ local function accept()
     return
   end
   edit=nil
+  if k=='increment' or k=='ceiling' then
+    if k=='increment' then increment=n else ceiling=n end
+    if n==0 then grow=false end
+    if writeConfig() then notice='已保存升限参数' end
+    return
+  end
   if k=='allMin' or k=='allBatch' then
     confirm={field=k=='allMin' and 'minimum' or 'batch',value=n,title=titles[k]}
     return
@@ -666,7 +738,10 @@ local function draw()
     add('保存',accept,c.green)
     add('取消',function() edit=nil end)
   elseif confirm then
-    if type(confirm)=='table' then
+    if type(confirm)=='table' and confirm.targets then
+      put(2,y+1,'取消前16种的 '..#confirm.targets..' 个订单？包括其他玩家提交的同类订单。',c.red,c.panel)
+      put(2,y+2,'无法确认最终产物的 '..confirm.unknown..' 单会跳过。自动已暂停。',c.amber,c.panel)
+    elseif type(confirm)=='table' then
       put(2,y+1,'确认将前16种的'..confirm.title..'改为 '..string.format('%.0f',confirm.value)..' 升？',c.amber,c.panel)
       put(2,y+2,'将覆盖该参数的单独设置，已提交的订单不变。',c.muted,c.panel)
     else
@@ -674,7 +749,8 @@ local function draw()
     end
     local add=row(y+3)
     add('确认',function()
-      if type(confirm)=='table' then
+      if type(confirm)=='table' and confirm.targets then cancelTargets(confirm)
+      elseif type(confirm)=='table' then
         for i=1,16 do
           local item=rules[i]
           if confirm.field=='batch' or confirm.value==0 then resetRetry(item) end
@@ -719,7 +795,15 @@ local function draw()
     if r.handle and r.sentAmount then message=message..'  本单 '..formatAmount(r.sentAmount)..' 升'
     elseif r.retryAmount then message=message..'  待重试 '..formatAmount(r.retryAmount)..' 升' end
     put(2,y+4,message..(r.detail and '  上次：'..r.detail or ''),r.detail and c.amber or c.muted,c.panel,width-2)
-    put(2,y+5,(running and '自动运行' or '自动暂停')..'  |  库存最低优先，同量按优先级，单项点卡片',c.muted,c.panel)
+    add=row(y+5)
+    add(grow and '升限开' or '升限关',function()
+      if increment<=0 or ceiling<=0 then notice='先设置每轮增量和封顶值';return end
+      grow=not grow
+      if writeConfig() then notice=grow and '全部启用项达标后自动提高目标' or '自动升限已关闭' end
+    end,grow and c.green or c.amber)
+    add('增量 '..formatAmount(increment),function() edit={key='increment',text=''} end)
+    add('封顶 '..formatAmount(ceiling),function() edit={key='ceiling',text=''} end)
+    add('取消等离子单',previewCancel,c.red)
   end
 end
 
