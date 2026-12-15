@@ -48,7 +48,7 @@ local me={address='abc',getStoredPower=function()return 100 end,
     return {request=function(n)
       local h={name=filter.name,n=n}
       assert(files['/home/plasma_manager.cfg']:find('#pending='..h.name,1,true))
-      h.hasFailed=function()return h.failed,'request failed (missing resources?)' end
+      h.hasFailed=function()return h.failed,h.reason or 'request failed (missing resources?)' end
       h.isComputing=function()return false end
       h.isCanceled=function()return h.cancel end
       h.isDone=function()return h.done end
@@ -90,13 +90,13 @@ edit.text='2M';accept();assert(selected.minimum==2e6)
 for i=2,3 do local r=rules[i];r.enabled=true;r.minimum=10000;r.batch=500 end
 rules[3].priority=9;running=true;poll();poll()
 assert(#orders==2 and orders[1].name=='plasma.calcium' and orders[2].n==1000)
-orders[1].failed=true;orders[2].done=true
+orders[1].reason='request failed (Exception)';orders[1].failed=true;orders[2].done=true
 tick(5,true);poll();assert(not online and count()==2)
 fluids[1].size=2000;tick(10,false);poll();assert(online and #orders==3 and orders[3].name=='plasma.iron')
 assert(rules[3].issue=='失败' and rules[1].issue=='完成')
 manual=rules[3];poll()
 assert(notice:find('冷却中') and notice:find('30'),notice)
-assert(rules[3].detail:find('未接单'))
+assert(rules[3].detail:find('异常'))
 assert(failureReason('request failed (missing resources)'):find('资源'))
 me.getCpus=function() return {{busy=true},{busy=false}} end
 assert(cpuInfo(me):find('1/2'))
@@ -146,6 +146,62 @@ run([=[
 init();assert(rules[1].minimum==1e8 and rules[2].minimum==2e6 and rules[2].batch==250)
 ]=])
 print('PASS bulk editing, cancel, individual overrides, lowest after completion, restart')
+files['/home/plasma_manager.cfg']=''
+orders={}
+run([=[
+init()
+local r=rules[2]
+r.batch=1000000;r.minimum=100000000;r.enabled=true
+limit=1;running=true;tick(100,false);poll()
+for i,n in ipairs({1000000,1000000,500000,250000,125000}) do
+  assert(#orders==i and orders[i].n==n,'wrong retry amount '..i)
+  orders[i].failed=true
+  tick(100+i*5,false);poll()
+  assert(cooldown(r)==(i==5 and 30 or 2),'wrong cooldown '..i)
+  poll();assert(#orders==i and r.batch==1000000)
+  tick(102+i*5,false);poll()
+end
+tick(155,false);poll();assert(orders[6].n==1000000)
+orders[6].failed=true;tick(160,false);poll()
+running=false;tick(163,false);poll();assert(#orders==6)
+manual=r;poll();assert(orders[7].n==1000000)
+orders[7].failed=true;poll();assert(cooldown(r)==30)
+running=true;tick(200,false);poll();orders[8].failed=true;poll()
+tick(203,false);poll();orders[9].failed=true;poll()
+tick(206,false);poll();assert(orders[10].n==500000)
+orders[10].done=true;poll();assert(orders[11].n==1000000)
+orders[11].failed=true;poll();tick(210,false);fluids[2].amount=r.minimum;poll()
+assert(#orders==11 and not r.retryAmount)
+]=])
+print('PASS adaptive retries, pause, manual, reset, target reached')
+files['/home/plasma_manager.cfg']=''
+orders={}
+run([=[
+init()
+local r=rules[2]
+r.batch=1000000;r.minimum=100000000;r.enabled=true
+fluids[2].amount=6935096
+limit=1;running=true;tick(300,false);poll()
+local completed=0
+for i=1,600 do
+  local h=r.handle
+  if h then
+    if h.n>500000 then h.failed=true
+    else
+      assert(h.n==500000)
+      h.done=true
+      completed=completed+1
+      fluids[2].amount=fluids[2].amount+h.n
+    end
+  end
+  tick(300+i*5,false);poll()
+  if r.retryAmount then tick(302+i*5,false);poll() end
+  if r.stock>=r.minimum then break end
+end
+assert(completed==187 and r.stock==100435096 and not r.handle)
+local n=#orders;poll();assert(#orders==n and r.minimum==100000000 and r.batch==1000000)
+print('PASS 187 half batches: 6935096 -> 100435096; stopped')
+]=])
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
