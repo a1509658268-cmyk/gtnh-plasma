@@ -39,7 +39,7 @@ local fluids={{name='plasma.helium',size=0,isCraftable=true},
   {name='plasma.tin',size=3e12,isCraftable=true},
   {name='plasma.lead',label='铅等离子体',size=0,isCraftable=true},
   {name='exciteddtcc',size=0,isCraftable=true}}
-local me={getCpus=function()return {{busy=false}} end,address='abc',getStoredPower=function()return 100 end,
+local me={getCpus=function()return {{busy=false},{busy=false}} end,address='abc',getStoredPower=function()return 100 end,
   getFluidsInNetwork=function()assert(not down); return fluids end,
   getFluidInNetwork=function()return nil end,
   getCraftable=function(filter,kind)
@@ -100,12 +100,14 @@ assert(rules[3].detail:find('异常'))
 assert(failureReason('request failed (missing resources)'):find('资源'))
 me.getCpus=function() return {{busy=true,cpu={finalOutput=function()return {name='unrelated'} end}},{busy=false}} end
 assert(cpuInfo(me):find('1/2'))
+me.getCpus=function()return {{busy=false},{busy=false}} end
 fluids[1].size=0;orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
 ]=])
 run([=[
 init();poll();assert(pending['plasma.helium'] and not rules[1].handle)
 assert(rules[5].minimum==2e6 and rules[3].priority==9)
 local n=#orders;poll();assert(#orders==n)
+me.getCpus=function()return {{busy=false},{busy=false},{busy=false}} end
 running=false;limit=10;manual=rules[5];rules[5].batch=123;block(true);poll()
 assert(#orders==n and saveFailed);block(false);manual=rules[5];poll();assert(#orders==n+1)
 ]=])
@@ -237,6 +239,49 @@ orders[2].isDone=function()return true,'no link' end
 poll();poll();assert(#orders==2 and pending[r.name] and not r.handle)
 ]=])
 print('PASS CPU deduplication, unknown CPU, stock delay, missing link')
+files['/home/plasma_manager.cfg']='#auto=1\n#limit=2\n'
+orders={}
+run([=[
+init()
+local function busy(name)
+  return {busy=true,cpu={finalOutput=function()return {name=name} end}}
+end
+local a=busy('plasma.boron')
+local free={busy=false}
+local cpus={a,a,a,a,a,a,free,free}
+me.getCpus=function()return cpus end
+for i=1,16 do local r=rules[i];r.minimum=1e9;r.batch=1e7;r.enabled=true end
+me.getCraftable=function()
+  return {request=function()
+    local h={hasFailed=function()return false end,isComputing=function()return false end,
+      isCanceled=function()return false end,isDone=function()return false end}
+    orders[#orders+1]=h;return h
+  end}
+end
+local resumed=running
+running=true
+for i=1,10 do poll() end
+manual=rules[2];poll()
+assert(#orders==0,'six busy boron CPUs leaked extra orders: '..#orders)
+assert(not resumed and count()==6)
+cpus={a,free,free};poll();poll();assert(#orders==1 and count()==2)
+local name
+for _,r in ipairs(rules) do if r.handle then name=r.name end end
+cpus={a,busy(name),free};poll();assert(count()==2 and #orders==1)
+limit=1;poll();assert(count()==2 and #orders==1)
+cpus={free,free};poll();assert(count()==1 and #orders==1)
+limit=2;cpus={busy('other'),free};poll();assert(#orders==1)
+running=false;width,height=160,50;screen(width,height);draw()
+input('touch',2,3);assert(not allCPUs and count()==1)
+cpus={a,a,free};poll();assert(count()==3)
+screen(width,height);draw();input('touch',2,3);assert(allCPUs)
+running=true
+cpus={free};poll();assert(#orders==1)
+cpus={free,free};poll();assert(#orders==2 and count()==2)
+for i=1,50 do poll() end
+assert(#orders==2)
+]=])
+print('PASS cap: six duplicate CPUs, startup, manual, delayed visibility, lower cap, no free CPU')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
