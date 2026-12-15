@@ -238,6 +238,14 @@ poll();assert(#orders==2)
 orders[2].isDone=function()return true,'no link' end
 poll();poll();assert(#orders==2 and pending[r.name] and not r.handle)
 ]=])
+run([=[
+init()
+local r=rules[2]
+pending[r.name]=true
+r.handle={hasFailed=function()return true,'no link' end}
+observe(r,100)
+assert(pending[r.name] and not r.handle and r.issue=='待核对')
+]=])
 print('PASS CPU deduplication, unknown CPU, stock delay, missing link')
 files['/home/plasma_manager.cfg']='#auto=1\n#limit=2\n'
 orders={}
