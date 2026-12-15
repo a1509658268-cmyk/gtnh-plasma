@@ -48,7 +48,7 @@ local me={address='abc',getStoredPower=function()return 100 end,
     return {request=function(n)
       local h={name=filter.name,n=n}
       assert(files['/home/plasma_manager.cfg']:find('#pending='..h.name,1,true))
-      h.hasFailed=function()return h.failed end
+      h.hasFailed=function()return h.failed,'request failed (missing resources?)' end
       h.isComputing=function()return false end
       h.isCanceled=function()return h.cancel end
       h.isDone=function()return h.done end
@@ -94,6 +94,12 @@ orders[1].failed=true;orders[2].done=true
 tick(5,true);poll();assert(not online and count()==2)
 tick(10,false);poll();assert(online and #orders==3 and orders[3].name=='plasma.iron')
 assert(rules[3].issue=='失败' and rules[1].issue=='完成')
+manual=rules[3];poll()
+assert(notice:find('冷却中') and notice:find('30'),notice)
+assert(rules[3].detail:find('未接单'))
+assert(failureReason('request failed (missing resources)'):find('资源'))
+me.getCpus=function() return {{busy=true},{busy=false}} end
+assert(cpuInfo(me):find('1/2'))
 orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
 ]=])
 run([=[
@@ -120,4 +126,3 @@ assert(files[boot]=='echo hello\n\n/home/plasma_manager.lua\n')
 assert(files['/home/plasma_manager.lua.previous']=='old')
 assert(files['/home/plasma_manager.cfg']==cfg)
 print('PASS installer, update, boot, backup, config')
-
