@@ -1,0 +1,123 @@
+-- Lua 5.2，隔离文件系统与硬件，直接运行生产函数
+local src=assert(io.open('plasma_manager.lua')):read('*a')
+assert(load(src))
+local files={['/home/plasma_manager.cfg']='plasma.helium\t2000\t1000\t1\t旧名称\n#priority=plasma.helium=8\n'}
+local fs={exists=function(p)return files[p]~=nil end,
+  remove=function(p)files[p]=nil;return true end,
+  rename=function(a,b)files[b],files[a]=files[a],nil;return true end}
+local full=false
+local disk={open=function(p,m)
+  if m=='r' then
+    if not files[p] then return nil end
+    return {read=function()return files[p] end,lines=function() return files[p]:gmatch('[^\n]+') end, close=function()end}
+  end
+  if full then return nil end
+  files[p]=''
+  return {write=function(self,s) files[p]=files[p]..s;return true end,
+    flush=function()return true end,close=function()return true end}
+end}
+local function chars(s)
+  local t={}
+  for ch in s:gmatch('[%z\1-\127\194-\244][\128-\191]*') do t[#t+1]=ch end
+  return t
+end
+local u={len=function(s)return #chars(s) end,sub=function(s,i,j)return table.concat(chars(s),'',i,j) end,
+  wlen=function(s)local w=0;for _,ch in ipairs(chars(s))do w=w+(#ch>1 and 2 or 1)end;return w end}
+local W,H,cells,words
+local function empty()end
+local gpu={setForeground=empty,setBackground=empty,fill=function(x,y,w,h)
+  assert(x>0 and y>0 and x+w-1<=W and y+h-1<=H)
+end,set=function(x,y,s)
+  assert(x>0 and y>0 and y<=H and x+u.wlen(s)-1<=W,s)
+  words[s]={x,y}
+  for k=x,x+u.wlen(s)-1 do local key=y*W+k
+    assert(not cells[key],'overlap '..s);cells[key]=true end
+end}
+local time,down,orders=0,false,{}
+local fluids={{name='plasma.helium',size=0,isCraftable=true},
+  {name='plasma.iron',amount=100,isCraftable=true},
+  {name='plasma.tin',size=3e12,isCraftable=true},
+  {name='plasma.lead',label='铅等离子体',size=0,isCraftable=true},
+  {name='exciteddtcc',size=0,isCraftable=true}}
+local me={address='abc',getStoredPower=function()return 100 end,
+  getFluidsInNetwork=function()assert(not down); return fluids end,
+  getFluidInNetwork=function()return nil end,
+  getCraftable=function(filter,kind)
+    assert(kind=='fluid')
+    if filter.name=='plasma.boron' then return nil end
+    return {request=function(n)
+      local h={name=filter.name,n=n}
+      assert(files['/home/plasma_manager.cfg']:find('#pending='..h.name,1,true))
+      h.hasFailed=function()return h.failed end
+      h.isComputing=function()return false end
+      h.isCanceled=function()return h.cancel end
+      h.isDone=function()return h.done end
+      orders[#orders+1]=h;return h
+    end}
+  end}
+package.loaded.component={gpu=gpu,type=function()return 'me_interface' end,
+  list=function(k)local sent=false;return function()if not sent and k=='me_interface' then sent=true;return 'abc' end end end,
+  proxy=function()return me end}
+package.loaded.computer={uptime=function()return time end}
+package.loaded.unicode=u
+package.loaded.keyboard={keys={}}
+package.loaded.event={}
+package.loaded.term={}
+package.loaded.filesystem=fs
+local prefix=assert(src:match('^(.-)local oldWidth,oldHeight'))
+local function run(code)
+  local env=setmetatable({io=disk,me=me,orders=orders,
+    tick=function(t,d)time=t;down=d end,block=function(v)full=v end,
+    screen=function(w,h) W,H,cells,words=w,h,{},{};return words end},{__index=_G})
+  assert(load(prefix..code,'tests','t',env))()
+end
+run([=[
+init();poll()
+assert(online and #rules==17 and rules[16].stock==3e12)
+assert(rules[1].priority==8 and rules[1].batch==1000)
+assert(rules[3].craft and rules[3].stock==0 and not rules[7].craft)
+assert(parseAmount('1.5K')==1500 and parseAmount('2m')==2e6 and parseAmount('3G')==3e9 and parseAmount('1T')==1e12)
+assert(trim('氦铁A',3)=='氦')
+for _,wh in ipairs({{72,25},{80,25},{106,33},{160,50}}) do
+  width,height=wh[1],wh[2]
+  for i=1,3 do page=i;screen(width,height);draw() end
+  page=1;edit={key='batch',text='1T'};screen(width,height);draw();edit=nil
+end
+local labels=screen(width,height);draw()
+input('touch',42,5);assert(selected==rules[5])
+input('touch',2,height-4);assert(edit.key=='minimum')
+edit.text='2M';accept();assert(selected.minimum==2e6)
+for i=2,3 do local r=rules[i];r.enabled=true;r.minimum=10000;r.batch=500 end
+rules[3].priority=9;running=true;poll();poll()
+assert(#orders==2 and orders[1].name=='plasma.calcium' and orders[2].n==1000)
+orders[1].failed=true;orders[2].done=true
+tick(5,true);poll();assert(not online and count()==2)
+tick(10,false);poll();assert(online and #orders==3 and orders[3].name=='plasma.iron')
+assert(rules[3].issue=='失败' and rules[1].issue=='完成')
+orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
+]=])
+run([=[
+init();poll();assert(pending['plasma.helium'] and not rules[1].handle)
+assert(rules[5].minimum==2e6 and rules[3].priority==9)
+local n=#orders;poll();assert(#orders==n)
+running=false;limit=10;manual=rules[5];rules[5].batch=123;block(true);poll()
+assert(#orders==n and saveFailed);block(false);manual=rules[5];poll();assert(#orders==n+1)
+]=])
+print('PASS stock, zero patterns, units, UI x4, touch, priority, concurrency, recovery, restart, disk, manual')
+
+local installer=assert(io.open('install.lua')):read('*a')
+local cfg=files['/home/plasma_manager.cfg']
+local boot='/home/.shrc'
+files[boot]='echo hello\n'
+files['/home/plasma_manager.lua']='old'
+local env=setmetatable({io=disk,loadfile=function(p)
+  assert(files[p]:gsub('\r',''):match('^(.-)%s*$')==src:gsub('\r',''):match('^(.-)%s*$'))
+  return function()end
+end},{__index=_G})
+local install=assert(load(installer,'install','t',env))
+install();install()
+assert(files[boot]=='echo hello\n\n/home/plasma_manager.lua\n')
+assert(files['/home/plasma_manager.lua.previous']=='old')
+assert(files['/home/plasma_manager.cfg']==cfg)
+print('PASS installer, update, boot, backup, config')
+
