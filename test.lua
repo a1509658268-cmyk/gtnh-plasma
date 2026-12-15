@@ -320,6 +320,52 @@ run([=[
 init();assert(not running and grow and increment==75 and ceiling==200 and rules[1].minimum==200)
 ]=])
 print('PASS growth, cap, persistence, guarded cancellation and changed output')
+files['/home/plasma_manager.cfg']='#pending=plasma.boron\n#pending=plasma.silver\n#limit=2\n#scope=plasma\n'
+orders={}
+run([=[
+init();tick(7000,false)
+local function busy(id)
+  return {busy=true,cpu={finalOutput=function()return {name=id} end}}
+end
+local b,s=busy('plasma.boron'),busy('plasma.silver')
+local free={busy=false}
+local cpus={b,s,free,free}
+me.getCpus=function()return cpus end
+local boron,silver=rules[7],rules[11]
+poll()
+local used,held=occupancy()
+assert(used==2 and held==0,'2 live + 2 matching saved locks counted as '..used)
+assert(status(boron)=='在制' and status(silver)=='在制')
+width,height=160,50;local labels=screen(width,height);draw()
+assert(labels['并行 2/2'])
+cpus={b,b,free,free};poll()
+used,held=occupancy();assert(used==3 and held==1)
+labels=screen(width,height);draw();assert(labels['并行 2/2'])
+cpus={b,s,free};poll()
+cpus={{busy=true,cpu={finalOutput=function()error('offline')end}},free}
+poll();assert(snapshot.unknown==1 and count()==2)
+cpus={s,free,free}
+fluids[#fluids].size=fluids[#fluids].size+1000
+tick(7010,false);poll();assert(count()==2)
+tick(7016,false);poll();assert(count()==1 and not pending[boron.name] and pending[silver.name])
+cpus={free,free};tick(7020,false);poll();tick(7030,false);poll()
+assert(count()==1 and pending[silver.name] and #orders==0)
+tick(7040,false);poll();assert(count()==0 and pending[silver.name] and silver.released)
+me.getCraftable=function() return {request=function() orders[1]={};return orders[1] end} end
+local calcium=rules[3];calcium.enabled=true;calcium.minimum=1e8;calcium.batch=10000000
+running=true;poll();assert(#orders==1 and calcium.handle and not silver.handle)
+]=])
+files['/home/plasma_manager.cfg']='#pending=plasma.boron\n#pending=plasma.silver\n#run8=1\n#limit=2\n#scope=plasma\n'
+run([=[
+init();assert(not running)
+me.getCpus=function()return {{busy=false},{busy=false}} end
+for i=0,3 do tick(8000+i*5,false);poll() end
+assert(count()==0 and pending['plasma.boron'] and pending['plasma.silver'])
+for i=4,6 do tick(8000+i*5,false);poll() end
+assert(not next(pending))
+]=])
+print('PASS 0 active and 2 restored locks cleared after confirmation')
+print('PASS two live plus two locks, distinct jobs, delayed settlement, no duplicate')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
