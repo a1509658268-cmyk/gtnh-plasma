@@ -248,7 +248,7 @@ local function observe(r, now)
   r.issue=state
   if state=='完成' or state=='失败' or state=='取消' then
     pending[r.name],r.handle,dirty=nil,nil,true
-    r.retryAt=now+(state=='完成' and POLL or RETRY)
+    r.retryAt=now+(state=='完成' and 0 or RETRY)
     if state=='失败' then
       r.detail=failureReason(reason)
       local log=io.open('/home/plasma_failure.log','w')
@@ -315,7 +315,7 @@ local function submit(me,r,now)
     return
   end
   r.handle,r.issue=h,'已提交'
-  notice=r.label..'已下单 '..formatAmount(r.batch)..' 毫桶'
+  notice=r.label..'已下单 '..formatAmount(r.batch)..' 升'
 end
 
 local function poll()
@@ -334,11 +334,28 @@ local function poll()
   if online==false then notice='网络已恢复' end
   online=true
   local now=computer.uptime()
+  local finished=false
+  for _,r in ipairs(rules) do
+    if r.handle then
+      observe(r,now)
+      if r.issue=='完成' then finished=true end
+    end
+  end
+  -- 完成事件可能晚于本轮第一次读取，按完成后的库存重新排序。
+  if finished then
+    ok,me=pcall(scan)
+    if not ok then
+      online=false
+      for _,r in ipairs(rules) do r.stock=nil; r.craft=false end
+      notice='订单完成后库存刷新失败，等待重新联网'
+      writeConfig()
+      return
+    end
+  end
   local queue={}
   for i,r in ipairs(rules) do
-    observe(r,now)
     if r.craft and not pending[r.name] and r.batch>0 and now>=r.retryAt then
-      r.issue=nil
+      if r.issue~='完成' or now>r.retryAt then r.issue=nil end
       if (once and once==r) or (not once and running and r.enabled and r.stock<r.minimum) then
         r.position=i
         r.distance=(i-roundRobin-1)%#rules
@@ -349,6 +366,7 @@ local function poll()
   if (dirty or saveFailed) and not writeConfig() then return end
   if edit or confirm then return end
   table.sort(queue,function(a,b)
+    if a.stock~=b.stock then return a.stock<b.stock end
     if a.priority~=b.priority then return a.priority>b.priority end
     return a.distance<b.distance
   end)
@@ -414,7 +432,7 @@ local function change(r,k,v)
   if writeConfig() then notice='参数已保存' end
 end
 
-local titles={minimum='库存下限',batch='单次下单量',priority='优先级',limit='最大并行数'}
+local titles={allMin='全体下限',allBatch='全体每单',minimum='库存下限',batch='单次下单量',priority='优先级',limit='最大并行数'}
 local function accept()
   local n=parseAmount(edit.text)
   local k=edit.key
@@ -423,6 +441,10 @@ local function accept()
     return
   end
   edit=nil
+  if k=='allMin' or k=='allBatch' then
+    confirm={field=k=='allMin' and 'minimum' or 'batch',value=n,title=titles[k]}
+    return
+  end
   if k=='limit' then limit=n; writeConfig() else change(selected,k,n) end
 end
 
@@ -483,7 +505,7 @@ local function draw()
   local r=selected
   local y=height-5
   for line=y,height do bar(line,c.panel) end
-  put(2,y,string.format('%02d  ',r.positionId or 0)..r.label..'   库存 '..(r.stock and string.format('%.0f',r.stock) or '未知')..' 毫桶    '..(r.craft and '有流体样板' or '未检出样板'),c.accent,c.panel,width-2)
+  put(2,y,string.format('%02d  ',r.positionId or 0)..r.label..'   库存 '..(r.stock and string.format('%.0f',r.stock) or '未知')..' 升    '..(r.craft and '有流体样板' or '未检出样板'),c.accent,c.panel,width-2)
   local function row(line)
     local x=2
     return function(label,fn,color)
@@ -493,6 +515,9 @@ local function draw()
   end
   if edit then
     put(2,y+1,titles[edit.key]..'  '..edit.text..'_',c.amber,c.panel)
+    if edit.key=='allMin' or edit.key=='allBatch' then
+      put(2,y+2,'仅修改前16种，单位升。设为零会停用这16项。',c.muted,c.panel)
+    end
     local add=row(y+3)
     for v in ('0123456789.KMGT'):gmatch('.') do
       add(v,function() if #edit.text<22 then edit.text=edit.text..v end end)
@@ -503,10 +528,23 @@ local function draw()
     add('保存',accept,c.green)
     add('取消',function() edit=nil end)
   elseif confirm then
-    put(2,y+1,confirm=='unlock' and '已在合成处理器确认旧单结束？解锁后该项将停用。' or '立即提交一单 '..formatAmount(r.batch)..' 毫桶？',c.amber,c.panel)
+    if type(confirm)=='table' then
+      put(2,y+1,'确认将前16种的'..confirm.title..'改为 '..string.format('%.0f',confirm.value)..' 升？',c.amber,c.panel)
+      put(2,y+2,'将覆盖该参数的单独设置，已提交的订单不变。',c.muted,c.panel)
+    else
+      put(2,y+1,confirm=='unlock' and '已在合成处理器确认旧单结束？解锁后该项将停用。' or '立即提交一单 '..formatAmount(r.batch)..' 升？',c.amber,c.panel)
+    end
     local add=row(y+3)
     add('确认',function()
-      if confirm=='unlock' then pending[r.name]=nil; change(r,'enabled',false)
+      if type(confirm)=='table' then
+        for i=1,16 do
+          local item=rules[i]
+          item[confirm.field]=confirm.value
+          if confirm.value==0 then item.enabled=false end
+        end
+        if writeConfig() then notice='已保存前16种的'..confirm.title end
+        nextPoll=0
+      elseif confirm=='unlock' then pending[r.name]=nil; change(r,'enabled',false)
       else manual=r; nextPoll=0 end
       confirm=nil
     end,c.green)
@@ -532,13 +570,15 @@ local function draw()
     add(running and '暂停自动' or '启动自动',function() running=not running; writeConfig(); nextPoll=0 end,running and c.red or c.green)
     add('最大并行 '..limit,function() edit={key='limit',text=''} end)
     add=row(y+3)
+    add('全体下限',function() edit={key='allMin',text=''} end,c.amber)
+    add('全体每单',function() edit={key='allBatch',text=''} end,c.amber)
     for _,n in ipairs({1000,1e6,1e9,1e12}) do
       add('下限+'..formatAmount(n),function() change(r,'minimum',math.min(MAX_AMOUNT,r.minimum+n)) end)
     end
     local wait=cooldown(r)
     local message=(wait>0 and '冷却中 '..wait..' 秒  ' or '')..(online and processors or '网络离线')
     put(2,y+4,message..(r.detail and '  上次：'..r.detail or ''),r.detail and c.amber or c.muted,c.panel,width-2)
-    put(2,y+5,(running and '自动运行' or '自动暂停')..'  |  点击卡片修改参数，优先级数字越大越先下单',c.muted,c.panel)
+    put(2,y+5,(running and '自动运行' or '自动暂停')..'  |  库存最低优先，同量按优先级，单项点卡片',c.muted,c.panel)
   end
 end
 
@@ -553,7 +593,7 @@ local function input(kind,a,b)
     if b==keys.enter then accept()
     elseif b==keys.back then edit.text=edit.text:sub(1,-2)
     elseif b==keys.escape then edit=nil
-    elseif a>0 and a<128 and string.char(a):match('[%d%.kKmMgGtT]') and #edit.text<22 then
+    elseif a>0 and a<128 and string.char(a):match('[%d%.kKmMgGtTlL]') and #edit.text<22 then
       edit.text=edit.text..string.char(a):upper()
     end
     changed=true
