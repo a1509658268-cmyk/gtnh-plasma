@@ -237,6 +237,37 @@ local function cooldown(r)
   return math.max(0,math.ceil(r.retryAt-computer.uptime()))
 end
 
+-- 缩单只影响下一次请求，不写入用户的下限和批量。
+local function resetRetry(r)
+  r.attempt,r.retryAmount=0,nil
+end
+
+local function planRetry(r,reason,now)
+  local why=tostring(reason or ''):lower()
+  if not r.autoRequest or not running or not r.enabled or r.baseBatch~=r.batch
+      or not (why=='request failed (missing resources?)' or why=='request failed (missing resources)') then
+    resetRetry(r)
+    return
+  end
+  local step=(r.attempt or 0)+1
+  local n=step==1 and r.batch or math.floor(r.sentAmount/2)
+  if step>4 or n<1 then resetRetry(r); return end
+  r.attempt,r.retryAmount,r.retryAt=step,n,now+2
+end
+
+local function pollDelay()
+  local delay=POLL
+  if online and running then
+    for _,r in ipairs(rules) do
+      if r.retryAmount and r.enabled and not r.handle then
+        local wait=r.retryAt-computer.uptime()
+        if wait>0 then delay=math.min(delay,wait) end
+      end
+    end
+  end
+  return delay
+end
+
 local function observe(r, now)
   if not r.handle then return end
   local h=r.handle
@@ -253,7 +284,9 @@ local function observe(r, now)
   if state=='完成' or state=='失败' or state=='取消' then
     pending[r.name],r.handle,dirty=nil,nil,true
     r.retryAt=now+(state=='完成' and 0 or RETRY)
+    if state~='失败' then resetRetry(r) end
     if state=='失败' then
+      planRetry(r,reason,now)
       r.detail=failureReason(reason)
       local log=io.open('/home/plasma_failure.log','w')
       if log then
@@ -306,20 +339,24 @@ local function scan()
   return me
 end
 
-local function submit(me,r,now)
+local function submit(me,r,automatic)
   local ok,recipe=pcall(me.getCraftable,{name=r.name},'fluid')
   if not ok or not recipe then
     r.craft=false; notice='未找到流体样板'; return
   end
   pending[r.name]=true
   if not writeConfig() then pending[r.name]=nil; return end
-  local sent,h=pcall(function() return recipe.request(r.batch) end)
+  if not automatic then resetRetry(r) end
+  local amount=r.retryAmount or r.batch
+  r.autoRequest,r.baseBatch,r.sentAmount=automatic,r.batch,amount
+  r.retryAmount=nil
+  local sent,h=pcall(function() return recipe.request(amount) end)
   if not sent or not h then
     notice='提交结果不明，请核对合成处理器'
     return
   end
   r.handle,r.issue=h,'已提交'
-  notice=r.label..'已下单 '..formatAmount(r.batch)..' 升'
+  notice=r.label..'已下单 '..formatAmount(amount)..' 升'
 end
 
 local function poll()
@@ -358,6 +395,7 @@ local function poll()
   end
   local queue={}
   for i,r in ipairs(rules) do
+    if r.stock>=r.minimum or not r.enabled or not running then resetRetry(r) end
     if r.craft and not pending[r.name] and r.batch>0 and now>=r.retryAt then
       if r.issue~='完成' or now>r.retryAt then r.issue=nil end
       if (once and once==r) or (not once and running and r.enabled and r.stock<r.minimum) then
@@ -384,7 +422,7 @@ local function poll()
   for _,r in ipairs(queue) do
     if count()>=limit or saveFailed then break end
     roundRobin=r.position
-    submit(me,r,now)
+    submit(me,r,once==nil)
   end
 end
 
@@ -431,6 +469,7 @@ local function status(r)
 end
 
 local function change(r,k,v)
+  if k=='batch' or k=='enabled' then resetRetry(r) end
   r[k]=v
   if r.minimum==0 or r.batch==0 then r.enabled=false end
   if writeConfig() then notice='参数已保存' end
@@ -543,6 +582,7 @@ local function draw()
       if type(confirm)=='table' then
         for i=1,16 do
           local item=rules[i]
+          if confirm.field=='batch' or confirm.value==0 then resetRetry(item) end
           item[confirm.field]=confirm.value
           if confirm.value==0 then item.enabled=false end
         end
@@ -581,6 +621,8 @@ local function draw()
     end
     local wait=cooldown(r)
     local message=(wait>0 and '冷却中 '..wait..' 秒  ' or '')..(online and processors or '网络离线')
+    if r.handle and r.sentAmount then message=message..'  本单 '..formatAmount(r.sentAmount)..' 升'
+    elseif r.retryAmount then message=message..'  待重试 '..formatAmount(r.retryAmount)..' 升' end
     put(2,y+4,message..(r.detail and '  上次：'..r.detail or ''),r.detail and c.amber or c.muted,c.panel,width-2)
     put(2,y+5,(running and '自动运行' or '自动暂停')..'  |  库存最低优先，同量按优先级，单项点卡片',c.muted,c.panel)
   end
@@ -620,7 +662,7 @@ local ok,err=xpcall(function()
   while not quitting do
     if computer.uptime()>=nextPoll then
       poll()
-      nextPoll=computer.uptime()+POLL
+      nextPoll=computer.uptime()+pollDelay()
     end
     if selected and selected.retryAt>computer.uptime() and not edit and not confirm then
       local left=cooldown(selected)
