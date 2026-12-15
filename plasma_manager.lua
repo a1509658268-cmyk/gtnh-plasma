@@ -87,6 +87,7 @@ local function addRule(name, label, minimum, batch, enabled)
   return rule, true
 end
 
+local allCPUs=true
 local function loadConfig()
   local path = CONFIG
   if not filesystem.exists(path) and filesystem.exists(path .. '.bak') then path = path .. '.bak' end
@@ -101,7 +102,9 @@ local function loadConfig()
     local id = line:match('^#pending=([%w_.:%-]+)$')
     if id then pending[id] = true end
     limit = math.min(64, math.max(1, tonumber(line:match('^#limit=(%d+)$')) or limit))
-    if line == '#auto=1' then running = true end
+    if line=='#auto=1' then notice='已升级并行保护，自动暂停，请核对旧单' end
+    if line=='#guardAuto=1' then running=true end
+    if line=='#scope=plasma' then allCPUs=false end
     local address = line:match('^#me=([%w-]+)$')
     if address then chosenAddress = address end
     local name, min, batch, enabled, label = line:match('^([^\t]+)\t(%d+)\t(%d+)\t([01])\t(.*)$')
@@ -118,7 +121,7 @@ local function saveConfig()
   if not file then return nil, err end
   local ok = true
   if chosenAddress then ok, err = file:write('#me=' .. chosenAddress .. '\n') end
-  if ok then ok, err = file:write('#limit='..limit..'\n#auto='..(running and 1 or 0)..'\n') end
+  if ok then ok, err = file:write('#limit='..limit..'\n#guardAuto='..(running and 1 or 0)..'\n#scope='..(allCPUs and 'all' or 'plasma')..'\n') end
   if ok then
     for _, rule in ipairs(rules) do
       local label = rule.label:gsub('[\t\r\n]', ' ')
@@ -201,18 +204,52 @@ local function init()
   selected = rules[1]
 end
 
+-- 每台处理器占一个名额。同一流体只能抵扣一份已确认的本机订单。
+local snapshot
+local function occupancy()
+  local n,unseen=0,0
+  local matched={}
+  if snapshot then
+    for _,task in ipairs(snapshot.busy) do
+      if allCPUs or task.plasma then
+        n=n+1
+        for id in pairs(task.names) do
+          local r=byName[id]
+          if pending[id] and r and r.handle and r.issue=='合成中' and not matched[id] then
+            matched[id]=true
+            break
+          end
+        end
+      end
+    end
+  end
+  for id in pairs(pending) do
+    if not matched[id] then unseen=unseen+1 end
+  end
+  return n+unseen,unseen
+end
+
 local function count()
-  local n=0
-  for _ in pairs(pending) do n=n+1 end
-  return n
+  local used=occupancy()
+  return used
+end
+
+local function blocked()
+  if not snapshot then return '处理器状态未知，停止下单' end
+  local used,held=occupancy()
+  if used>=limit then return '并行已满 '..used..'/'..limit..'，等待已有任务结束' end
+  if snapshot.free<=held then return '无可用处理器，等待空位' end
 end
 
 local processors=''
 local function readJobs(me)
   local jobs,free,total={},0,0
+  local busy,task={}
   local function record(stack)
     if type(stack)~='table' or type(stack.name)~='string' or stack.name=='' then return false end
     jobs[stack.name]=true
+    task.names[stack.name]=true
+    if byName[stack.name] or stack.name:lower():find('plasma',1,true) then task.plasma=true end
     return true
   end
   for _,entry in pairs(me.getCpus()) do
@@ -220,6 +257,8 @@ local function readJobs(me)
     if entry.busy==false then free=free+1
     else
       assert(entry.busy==true and entry.cpu)
+      task={names={}}
+      busy[#busy+1]=task
       local cpu=entry.cpu
       local ok,out=pcall(function() return cpu.finalOutput() end)
       if not ok or not record(out) then
@@ -232,13 +271,13 @@ local function readJobs(me)
     end
   end
   assert(total>0)
-  return '空闲处理器 '..free..'/'..total,jobs
+  return '空闲处理器 '..free..'/'..total,jobs,{busy=busy,free=free}
 end
 
 local function cpuInfo(me)
-  local ok,msg,jobs=pcall(readJobs,me)
+  local ok,msg,jobs,info=pcall(readJobs,me)
   if not ok then return '无法核对处理器，暂停下单',nil end
-  return msg,jobs
+  return msg,jobs,info
 end
 
 local function failureReason(reason)
@@ -423,7 +462,7 @@ local function poll()
     end
   end
   local jobs
-  processors,jobs=cpuInfo(me)
+  processors,jobs,snapshot=cpuInfo(me)
   local queue={}
   for i,r in ipairs(rules) do
     r.external=jobs and jobs[r.name]
@@ -459,13 +498,14 @@ local function poll()
     elseif not once.craft then notice='未检测到该流体的样板'
     elseif once.batch<=0 then notice='请设置单次下单量'
     elseif cooldown(once)>0 then notice=once.label..'冷却中，还需 '..cooldown(once)..' 秒'
-    elseif count()>=limit then notice='已达到程序并行上限' end
+    elseif blocked() then notice=blocked() end
   end
-  for _,r in ipairs(queue) do
-    if count()>=limit or saveFailed then break end
-    roundRobin=r.position
-    submit(me,r,once==nil)
-  end
+  local r=queue[1]
+  if not r or saveFailed then return end
+  local stop=blocked()
+  if stop then notice=stop; return end
+  roundRobin=r.position
+  submit(me,r,once==nil)
 end
 
 local function trim(value, space)
@@ -532,7 +572,7 @@ local function accept()
     confirm={field=k=='allMin' and 'minimum' or 'batch',value=n,title=titles[k]}
     return
   end
-  if k=='limit' then limit=n; writeConfig() else change(selected,k,n) end
+  if k=='limit' then limit=n; writeConfig();nextPoll=0 else change(selected,k,n) end
 end
 
 local function draw()
@@ -551,9 +591,20 @@ local function draw()
   bar(1,c.panel)
   put(2,1,'超维度燃料  /  等离子体',c.accent,c.panel)
   put(28,1,online and '网络在线' or '网络断开',online and c.green or c.red,c.panel)
-  put(39,1,'并行 '..count()..'/'..limit,c.text,c.panel)
+  local used,held=occupancy()
+  local known=online and snapshot
+  put(39,1,'并行 '..(known and used or '?')..'/'..limit,used>=limit and c.amber or c.text,c.panel,width-60)
+  button(2,3,allCPUs and '全网计数' or '等离子计数',function()
+    if running then notice='请先暂停自动，再切换计数范围';return end
+    allCPUs=not allCPUs
+    if writeConfig() then notice=allCPUs and '计入全网所有合成任务' or '只计入识别到的等离子体任务和本机预留' end
+    nextPoll=0
+  end,c.accent)
+  if known then
+    put(16,3,'在制 '..(used-held)..'  本机预留 '..held..'  空闲处理器 '..snapshot.free,c.muted,0,width-16)
+  else put(16,3,'处理器状态未知，禁止下单',c.amber) end
   button(width-20,1,'刷新',function() nextPoll=0 end,c.amber)
-  button(width-11,1,'退出',function() quitting=true end)
+  button(width-11,1,'退出',function() running=false; writeConfig(); quitting=true end)
   put(2,2,saveFailed and '保存失败，已暂停，请检查硬盘' or notice,c.amber,0,width-22)
   button(width-18,2,'上页',function() page=page-1 end)
   put(width-11,2,page..'/'..pages,c.text,0,5)
