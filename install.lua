@@ -340,6 +340,7 @@ local function observe(r, now)
   local h=r.handle
   local ok,state,reason=pcall(function()
     local failed,why=h.hasFailed()
+    if failed and tostring(why):lower():find('no link',1,true) then return '待核对' end
     if failed then return '失败',why end
     if h.isComputing() then return '计算中' end
     if h.isCanceled() then return '取消' end
