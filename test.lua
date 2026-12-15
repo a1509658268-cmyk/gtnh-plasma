@@ -66,7 +66,7 @@ package.loaded.term={}
 package.loaded.filesystem=fs
 local prefix=assert(src:match('^(.-)local oldWidth,oldHeight'))
 local function run(code)
-  local env=setmetatable({io=disk,me=me,orders=orders,
+  local env=setmetatable({io=disk,me=me,orders=orders,fluids=fluids,
     tick=function(t,d)time=t;down=d end,block=function(v)full=v end,
     screen=function(w,h) W,H,cells,words=w,h,{},{};return words end},{__index=_G})
   assert(load(prefix..code,'tests','t',env))()
@@ -92,7 +92,7 @@ rules[3].priority=9;running=true;poll();poll()
 assert(#orders==2 and orders[1].name=='plasma.calcium' and orders[2].n==1000)
 orders[1].failed=true;orders[2].done=true
 tick(5,true);poll();assert(not online and count()==2)
-tick(10,false);poll();assert(online and #orders==3 and orders[3].name=='plasma.iron')
+fluids[1].size=2000;tick(10,false);poll();assert(online and #orders==3 and orders[3].name=='plasma.iron')
 assert(rules[3].issue=='失败' and rules[1].issue=='完成')
 manual=rules[3];poll()
 assert(notice:find('冷却中') and notice:find('30'),notice)
@@ -100,7 +100,7 @@ assert(rules[3].detail:find('未接单'))
 assert(failureReason('request failed (missing resources)'):find('资源'))
 me.getCpus=function() return {{busy=true},{busy=false}} end
 assert(cpuInfo(me):find('1/2'))
-orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
+fluids[1].size=0;orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
 ]=])
 run([=[
 init();poll();assert(pending['plasma.helium'] and not rules[1].handle)
@@ -111,6 +111,41 @@ assert(#orders==n and saveFailed);block(false);manual=rules[5];poll();assert(#or
 ]=])
 print('PASS stock, zero patterns, units, UI x4, touch, priority, concurrency, recovery, restart, disk, manual')
 
+files['/home/plasma_manager.cfg']=''
+orders={}
+run([=[
+init();poll()
+local function tap(label)
+  local labels=screen(width,height);draw()
+  local pt=assert(labels['['..label..']'],label)
+  input('touch',pt[1],pt[2])
+end
+for _,wh in ipairs({{72,25},{80,25},{106,33},{160,50}}) do
+  width,height=wh[1],wh[2]
+  tap('全体下限');edit.text='100M';tap('保存');tap('取消')
+  assert(rules[1].minimum==0)
+end
+tap('全体下限');edit.text='100M';tap('保存');tap('确认')
+tap('全体每单');edit.text='1.5K';tap('保存');tap('确认')
+for i=1,16 do assert(rules[i].minimum==1e8 and rules[i].batch==1500 and not rules[i].enabled) end
+assert(rules[17].minimum==0 and rules[17].batch==0)
+selected=rules[2];tap('库存下限 100M');edit.text='2M';accept()
+tap('单次下单量 1.5K');edit.text='250L';accept()
+assert(rules[2].batch==250 and rules[1].batch==1500 and rules[1].minimum==1e8)
+rules[2].priority=999
+for i=1,2 do rules[i].enabled=true end
+limit=1;running=true;poll()
+assert(#orders==1 and orders[1].name=='plasma.helium')
+orders[1].isDone=function() fluids[1].size=1500;return true end
+tick(20,false);poll()
+assert(#orders==2 and orders[2].name=='plasma.iron' and orders[2].n==250)
+orders[2].done=true;fluids[2].amount=350;tick(25,false);poll()
+assert(#orders==3 and orders[3].name=='plasma.iron')
+]=])
+run([=[
+init();assert(rules[1].minimum==1e8 and rules[2].minimum==2e6 and rules[2].batch==250)
+]=])
+print('PASS bulk editing, cancel, individual overrides, lowest after completion, restart')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
