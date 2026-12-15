@@ -211,11 +211,38 @@ local function count()
   return n
 end
 
+local processors=''
+local function cpuInfo(me)
+  local ok,list=pcall(function() return me.getCpus() end)
+  if not ok or type(list)~='table' then return '处理器状态未知' end
+  local free,total=0,0
+  for _,cpu in pairs(list) do
+    total=total+1
+    if cpu.busy==false then free=free+1 end
+  end
+  return '空闲处理器 '..free..'/'..total
+end
+
+local function failureReason(reason)
+  local s=tostring(reason or ''):lower()
+  if s:find('missing resources?',1,true) then return '网络未接单，请检查处理器容量和材料' end
+  if s:find('missing resources',1,true) then return '合成计算取消，接口报告资源不足' end
+  if s:find('no controller',1,true) then return '网络控制器不可用' end
+  if s:find('no link',1,true) then return '合成任务连接丢失' end
+  if s:find('exception',1,true) then return '合成计算异常，请检查样板和材料' end
+  return '网络未返回明确原因'
+end
+
+local function cooldown(r)
+  return math.max(0,math.ceil(r.retryAt-computer.uptime()))
+end
+
 local function observe(r, now)
   if not r.handle then return end
   local h=r.handle
-  local ok,state=pcall(function()
-    if h.hasFailed() then return '失败' end
+  local ok,state,reason=pcall(function()
+    local failed,why=h.hasFailed()
+    if failed then return '失败',why end
     if h.isComputing() then return '计算中' end
     if h.isCanceled() then return '取消' end
     if h.isDone() then return '完成' end
@@ -226,7 +253,16 @@ local function observe(r, now)
   if state=='完成' or state=='失败' or state=='取消' then
     pending[r.name],r.handle,dirty=nil,nil,true
     r.retryAt=now+(state=='完成' and POLL or RETRY)
-    notice=r.label..'订单'..state
+    if state=='失败' then
+      r.detail=failureReason(reason)
+      local log=io.open('/home/plasma_failure.log','w')
+      if log then
+        log:write(r.name..' '..tostring(reason or ''):sub(1,1000))
+        log:close()
+      end
+    elseif state=='取消' then r.detail='任务已取消'
+    else r.detail=nil end
+    notice=r.label..'订单'..state..(r.detail and '  '..r.detail or '')
   end
 end
 
@@ -298,6 +334,7 @@ local function poll()
     if not notice:find('网络') then notice='读取失败，请检查供电、频道和适配器' end
     return
   end
+  processors=cpuInfo(me)
   if online==false then notice='网络已恢复' end
   online=true
   local now=computer.uptime()
@@ -319,7 +356,13 @@ local function poll()
     if a.priority~=b.priority then return a.priority>b.priority end
     return a.distance<b.distance
   end)
-  if once and (#queue==0 or count()>=limit) then notice='未提交，请检查样板、任务、冷却和并行上限' end
+  if once then
+    if pending[once.name] then notice='已有任务，请勿重复提交'
+    elseif not once.craft then notice='未检测到该流体的样板'
+    elseif once.batch<=0 then notice='请设置单次下单量'
+    elseif cooldown(once)>0 then notice=once.label..'冷却中，还需 '..cooldown(once)..' 秒'
+    elseif count()>=limit then notice='已达到程序并行上限' end
+  end
   for _,r in ipairs(queue) do
     if count()>=limit or saveFailed then break end
     roundRobin=r.position
@@ -496,6 +539,9 @@ local function draw()
     for _,n in ipairs({1000,1e6,1e9,1e12}) do
       add('下限+'..formatAmount(n),function() change(r,'minimum',math.min(MAX_AMOUNT,r.minimum+n)) end)
     end
+    local wait=cooldown(r)
+    local message=(wait>0 and '冷却中 '..wait..' 秒  ' or '')..(online and processors or '网络离线')
+    put(2,y+4,message..(r.detail and '  上次：'..r.detail or ''),r.detail and c.amber or c.muted,c.panel,width-2)
     put(2,y+5,(running and '自动运行' or '自动暂停')..'  |  点击卡片修改参数，优先级数字越大越先下单',c.muted,c.panel)
   end
 end
@@ -535,6 +581,10 @@ local ok,err=xpcall(function()
     if computer.uptime()>=nextPoll then
       poll()
       nextPoll=computer.uptime()+POLL
+    end
+    if selected and selected.retryAt>computer.uptime() and not edit and not confirm then
+      local left=cooldown(selected)
+      if selected.displayWait~=left then selected.displayWait=left; changed=true end
     end
     if changed then
       for i,r in ipairs(rules) do r.positionId=i end
