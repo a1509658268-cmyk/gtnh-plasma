@@ -39,7 +39,7 @@ local fluids={{name='plasma.helium',size=0,isCraftable=true},
   {name='plasma.tin',size=3e12,isCraftable=true},
   {name='plasma.lead',label='铅等离子体',size=0,isCraftable=true},
   {name='exciteddtcc',size=0,isCraftable=true}}
-local me={address='abc',getStoredPower=function()return 100 end,
+local me={getCpus=function()return {{busy=false}} end,address='abc',getStoredPower=function()return 100 end,
   getFluidsInNetwork=function()assert(not down); return fluids end,
   getFluidInNetwork=function()return nil end,
   getCraftable=function(filter,kind)
@@ -98,7 +98,7 @@ manual=rules[3];poll()
 assert(notice:find('冷却中') and notice:find('30'),notice)
 assert(rules[3].detail:find('异常'))
 assert(failureReason('request failed (missing resources)'):find('资源'))
-me.getCpus=function() return {{busy=true},{busy=false}} end
+me.getCpus=function() return {{busy=true,cpu={finalOutput=function()return {name='unrelated'} end}},{busy=false}} end
 assert(cpuInfo(me):find('1/2'))
 fluids[1].size=0;orders[3].cancel=true;tick(15,false);poll();assert(#orders==4 and rules[2].issue=='取消')
 ]=])
@@ -169,7 +169,7 @@ orders[7].failed=true;poll();assert(cooldown(r)==30)
 running=true;tick(200,false);poll();orders[8].failed=true;poll()
 tick(203,false);poll();orders[9].failed=true;poll()
 tick(206,false);poll();assert(orders[10].n==500000)
-orders[10].done=true;poll();assert(orders[11].n==1000000)
+fluids[2].amount=fluids[2].amount+500000;orders[10].done=true;poll();assert(orders[11].n==1000000)
 orders[11].failed=true;poll();tick(210,false);fluids[2].amount=r.minimum;poll()
 assert(#orders==11 and not r.retryAmount)
 ]=])
@@ -202,6 +202,41 @@ assert(completed==187 and r.stock==100435096 and not r.handle)
 local n=#orders;poll();assert(#orders==n and r.minimum==100000000 and r.batch==1000000)
 print('PASS 187 half batches: 6935096 -> 100435096; stopped')
 ]=])
+files['/home/plasma_manager.cfg']=''
+orders={}
+run([=[
+init()
+local r=rules[7]
+r.minimum=100000000;r.batch=10000000;r.enabled=true
+fluids[2].amount=100
+me.getCraftable=function(filter,kind)
+  return {request=function(n)
+    local h={hasFailed=function()return false end,isComputing=function()return false end,
+      isCanceled=function()return false end,isDone=function()return false end}
+    orders[#orders+1]=h;return h
+  end}
+end
+local cpu={finalOutput=function()return {name='plasma.boron'} end}
+me.getCpus=function()return {{busy=true,cpu=cpu},{busy=false}} end
+running=true;tick(5000,false);poll();manual=r;poll()
+assert(#orders==0,'duplicate while another CPU produces boron')
+cpu.finalOutput=function()return nil,'No crafting monitor' end
+cpu.activeItems=function()return {{name='plasma.boron'}} end
+cpu.pendingItems=function()return {} end
+poll();assert(#orders==0)
+cpu.pendingItems=cpu.activeItems;cpu.activeItems=function()return {} end
+poll();assert(#orders==0)
+cpu.pendingItems=function()error('offline')end;poll();assert(#orders==0)
+me.getCpus=function()return {{busy=false}} end
+poll();poll();assert(#orders==1)
+orders[1].isDone=function()return true end
+poll();tick(5010,false);poll();assert(#orders==1 and pending[r.name])
+fluids[#fluids+1]={name='plasma.boron',size=10000000,isCraftable=true}
+poll();assert(#orders==2)
+orders[2].isDone=function()return true,'no link' end
+poll();poll();assert(#orders==2 and pending[r.name] and not r.handle)
+]=])
+print('PASS CPU deduplication, unknown CPU, stock delay, missing link')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
