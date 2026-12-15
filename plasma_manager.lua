@@ -105,7 +105,8 @@ local function loadConfig()
     limit = math.min(64, math.max(1, tonumber(line:match('^#limit=(%d+)$')) or limit))
     if line=='#auto=1' then notice='已升级并行保护，自动暂停，请核对旧单' end
     if line=='#guardAuto=1' then notice='升级后已暂停，请核对旧单' end
-    if line=='#run8=1' then running=true end
+    if line=='#run8=1' then notice='升级已暂停，核对旧单后可启动' end
+    if line=='#run10=1' then running=true end
     if line=='#grow=1' then grow=true end
     increment=tonumber(line:match('^#step=(%d+)$')) or increment
     ceiling=tonumber(line:match('^#cap=(%d+)$')) or ceiling
@@ -126,7 +127,7 @@ local function saveConfig()
   if not file then return nil, err end
   local ok = true
   if chosenAddress then ok, err = file:write('#me=' .. chosenAddress .. '\n') end
-  if ok then ok, err = file:write('#limit='..limit..'\n#run8='..(running and 1 or 0)..'\n#scope='..(allCPUs and 'all' or 'plasma')..'\n') end
+  if ok then ok, err = file:write('#limit='..limit..'\n#run10='..(running and 1 or 0)..'\n#scope='..(allCPUs and 'all' or 'plasma')..'\n') end
   if ok then ok,err=file:write(string.format('#grow=%d\n#step=%.0f\n#cap=%.0f\n',grow and 1 or 0,increment,ceiling)) end
   if ok then
     for _, rule in ipairs(rules) do
@@ -204,6 +205,7 @@ local function init()
     return a.name < b.name
   end)
   for _,r in ipairs(rules) do
+    r.restored=pending[r.name]
     r.priority = priorities[r.name] or 1
     if not r.index and r.label:find('[a-zA-Z]') then r.label='其他流体' end
   end
@@ -221,7 +223,7 @@ local function occupancy()
         n=n+1
         for id in pairs(task.names) do
           local r=byName[id]
-          if pending[id] and r and r.handle and r.issue=='合成中' and not matched[id] then
+          if pending[id] and r and not matched[id] and (task.final==id or (r.handle and r.issue=='合成中')) then
             matched[id]=true
             break
           end
@@ -230,7 +232,7 @@ local function occupancy()
     end
   end
   for id in pairs(pending) do
-    if not matched[id] then unseen=unseen+1 end
+    if not matched[id] and not (byName[id] and byName[id].released) then unseen=unseen+1 end
   end
   return n+unseen,unseen
 end
@@ -243,7 +245,8 @@ end
 local function blocked()
   if not snapshot then return '处理器状态未知，停止下单' end
   local used,held=occupancy()
-  if used>=limit then return '并行已满 '..used..'/'..limit..'，等待已有任务结束' end
+  if snapshot.unknown>0 then return '有 '..snapshot.unknown..' 台处理器待核对，稍后重查' end
+  if used>=limit then return '名额已满：在制 '..(used-held)..'，预留 '..held end
   if snapshot.free<=held then return '无可用处理器，等待空位' end
 end
 
@@ -258,26 +261,35 @@ local function readJobs(me)
     if byName[stack.name] or stack.name:lower():find('plasma',1,true) then task.plasma=true end
     return true
   end
+  local unknown,finals=0,{}
+  local function identify(cpu)
+    local ok,out=pcall(function() return cpu.finalOutput() end)
+    if ok and record(out) then
+      task.final=out.name
+      finals[out.name]=true
+      return true
+    end
+    local seen=false
+    for _,item in pairs(cpu.activeItems()) do assert(record(item));seen=true end
+    for _,item in pairs(cpu.pendingItems()) do assert(record(item));seen=true end
+    return seen
+  end
   for _,entry in pairs(me.getCpus()) do
     total=total+1
     if entry.busy==false then free=free+1
     else
-      assert(entry.busy==true and entry.cpu)
       task={names={}}
-      busy[#busy+1]=task
-      local cpu=entry.cpu
-      local ok,out=pcall(function() return cpu.finalOutput() end)
-      if not ok or not record(out) then
-        -- 无合成监控器时查正在生产和待生产的输出，不能把已存材料当成订单。
-        local seen=false
-        for _,item in pairs(cpu.activeItems()) do assert(record(item));seen=true end
-        for _,item in pairs(cpu.pendingItems()) do assert(record(item));seen=true end
-        assert(seen)
+      local ok,seen=pcall(identify,entry.cpu)
+      if ok and seen then
+        busy[#busy+1]=task
+      else
+        local valid,active=pcall(function() return entry.cpu.isBusy() end)
+        if valid and active==false then free=free+1 else unknown=unknown+1 end
       end
     end
   end
   assert(total>0)
-  return '空闲处理器 '..free..'/'..total,jobs,{busy=busy,free=free}
+  return '空闲处理器 '..free..'/'..total,jobs,{busy=busy,free=free,unknown=unknown,finals=finals}
 end
 
 local function cpuInfo(me)
@@ -319,7 +331,7 @@ local function planRetry(r,reason,now)
 end
 
 local function pollDelay()
-  local delay=POLL
+  local delay=(snapshot and snapshot.unknown>0) and 2 or POLL
   if online and running then
     for _,r in ipairs(rules) do
       if r.retryAmount and r.enabled and not r.handle then
@@ -419,6 +431,7 @@ local function submit(me,r,automatic)
   if not ok or not recipe then
     r.craft=false; notice='未找到流体样板'; return
   end
+  r.released,r.absentAt,r.trackedStock,r.restored,r.clearSince=nil,nil,nil,nil,nil
   pending[r.name]=true
   if not writeConfig() then pending[r.name]=nil; return end
   if not automatic then resetRetry(r) end
@@ -494,6 +507,38 @@ local function cancelTargets(plan)
   notice='已发取消请求 '..n..' 单，跳过 '..(#plan.targets-n+plan.unknown)..' 单，自动已暂停'
   nextPoll=0
 end
+-- 丢失句柄时，流体锁和并行名额分开处理。不可读的扫描不算作离线证据。
+local function reconcile(r,now)
+  if not pending[r.name] or r.handle or r.waitSince then return end
+  if not snapshot or snapshot.unknown>0 then r.absentAt=nil;r.clearSince=nil;return end
+  if r.external then
+    r.absentAt,r.released,r.clearSince=nil,nil,nil
+    if snapshot.finals[r.name] then r.trackedStock=r.trackedStock or r.before or r.stock end
+    return
+  end
+  r.absentAt=r.absentAt or now
+  local exact=true
+  for _,task in ipairs(snapshot.busy) do
+    if not task.final then exact=false;break end
+  end
+  if exact then r.clearSince=r.clearSince or now else r.clearSince=nil end
+  if (r.restored or r.trackedStock) and r.clearSince and now-r.clearSince>=30 then
+    pending[r.name],r.released,r.restored,r.clearSince=nil,nil,nil,nil
+    r.issue,r.detail,dirty=nil,nil,true
+    notice=r.label..'连续核对无在制，已解除旧锁'
+    return
+  end
+  local elapsed=now-r.absentAt
+  if elapsed<5 then return end
+  if r.trackedStock and (r.stock>r.trackedStock or r.minimum>0 and r.stock>=r.minimum) then
+    pending[r.name],r.trackedStock,r.absentAt,r.released=nil,nil,nil,nil
+    r.issue,r.detail,dirty='完成',nil,true
+    notice=r.label..'已回流，名额已释放'
+  elseif elapsed>=15 then
+    r.released=true
+    r.detail='未见在制，仅锁此项，不占并行'
+  end
+end
 local function poll()
   changed=true
   local once=manual
@@ -501,7 +546,7 @@ local function poll()
   local ok,me=pcall(scan)
   if not ok then
     online=false
-    for _,r in ipairs(rules) do r.stock=nil; r.craft=false end
+    for _,r in ipairs(rules) do r.stock=nil; r.craft=false;r.absentAt=nil;r.clearSince=nil;r.external=nil end
     notice=type(me)=='string' and me:match('([^:]+)$') or ''
     if not notice:find('网络') then notice='读取失败，请检查供电、频道和适配器' end
     return
@@ -528,12 +573,15 @@ local function poll()
     end
   end
   local jobs
+  local stale=not snapshot or snapshot.unknown>0
   processors,jobs,snapshot=cpuInfo(me)
+  if stale and snapshot and snapshot.unknown==0 then notice='处理器已核对' end
   local queue={}
   for i,r in ipairs(rules) do
     r.external=jobs and jobs[r.name]
+    reconcile(r,now)
     if r.waitSince then
-      if jobs and not r.external and (r.stock>r.before or r.stock>=r.minimum and r.minimum>0) then
+      if jobs and snapshot.unknown==0 and not r.external and (r.stock>r.before or r.stock>=r.minimum and r.minimum>0) then
         r.waitSince,pending[r.name],dirty=nil,nil,true
       elseif now-r.waitSince>=60 then
         r.waitSince=nil
@@ -550,10 +598,12 @@ local function poll()
       end
     end
   end
-  if jobs and not once then raiseTargets(now) end
+  if jobs and snapshot.unknown==0 and not once then raiseTargets(now) end
   if (dirty or saveFailed) and not writeConfig() then return end
   if edit or confirm then return end
   if not jobs then notice=processors;return end
+  if not queue[1] and notice:find('名额已满',1,true) and not blocked() then notice='已有空位，等待补货' end
+  if snapshot.unknown>0 then notice=blocked();return end
   table.sort(queue,function(a,b)
     if a.stock~=b.stock then return a.stock<b.stock end
     if a.priority~=b.priority then return a.priority>b.priority end
@@ -608,6 +658,8 @@ local function button(x, y, label, action, color)
 end
 
 local function status(r)
+  if r.external and pending[r.name] then return '在制',colors.green end
+  if r.released and pending[r.name] then return '仅锁本项',colors.amber end
   if r.waitSince then return '等回流',colors.amber end
   if r.external and not pending[r.name] then return '已有单',colors.amber end
   if pending[r.name] then return r.handle and r.issue or '待核对',colors.amber end
@@ -666,7 +718,7 @@ local function draw()
   put(28,1,online and '网络在线' or '网络断开',online and c.green or c.red,c.panel)
   local used,held=occupancy()
   local known=online and snapshot
-  put(39,1,'并行 '..(known and used or '?')..'/'..limit,used>=limit and c.amber or c.text,c.panel,width-60)
+  put(39,1,'并行 '..(known and (used-held) or '?')..'/'..limit,used>=limit and c.amber or c.text,c.panel,width-60)
   button(2,3,allCPUs and '全网计数' or '等离子计数',function()
     if running then notice='请先暂停自动，再切换计数范围';return end
     allCPUs=not allCPUs
@@ -674,7 +726,7 @@ local function draw()
     nextPoll=0
   end,c.accent)
   if known then
-    put(16,3,'在制 '..(used-held)..'  本机预留 '..held..'  空闲处理器 '..snapshot.free,c.muted,0,width-16)
+    put(16,3,'在制 '..(used-held)..'  本机预留 '..held..'  空闲处理器 '..snapshot.free..(snapshot.unknown>0 and '  未知 '..snapshot.unknown or ''),c.muted,0,width-16)
   else put(16,3,'处理器状态未知，禁止下单',c.amber) end
   button(width-20,1,'刷新',function() nextPoll=0 end,c.amber)
   button(width-11,1,'退出',function() running=false; writeConfig(); quitting=true end)
@@ -760,7 +812,9 @@ local function draw()
         end
         if writeConfig() then notice='已保存前16种的'..confirm.title end
         nextPoll=0
-      elseif confirm=='unlock' then pending[r.name]=nil; change(r,'enabled',false)
+      elseif confirm=='unlock' then
+        if r.external or not snapshot or snapshot.unknown>0 or not online then notice='仍有任务或未核实，不能解锁'
+        else pending[r.name]=nil; change(r,'enabled',false) end
       else manual=r; nextPoll=0 end
       confirm=nil
     end,c.green)
@@ -775,7 +829,7 @@ local function draw()
       if r.minimum==0 or r.batch==0 then notice='请先设置下限和单次下单量'
       else change(r,'enabled',not r.enabled) end
     end,c.amber)
-    if pending[r.name] and not r.handle and not r.waitSince then
+    if pending[r.name] and not r.handle and not r.waitSince and not r.external then
       add('核对解锁',function() confirm='unlock' end,c.red)
     else
       add('立即下单',function()
