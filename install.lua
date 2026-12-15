@@ -212,15 +212,37 @@ local function count()
 end
 
 local processors=''
-local function cpuInfo(me)
-  local ok,list=pcall(function() return me.getCpus() end)
-  if not ok or type(list)~='table' then return '处理器状态未知' end
-  local free,total=0,0
-  for _,cpu in pairs(list) do
-    total=total+1
-    if cpu.busy==false then free=free+1 end
+local function readJobs(me)
+  local jobs,free,total={},0,0
+  local function record(stack)
+    if type(stack)~='table' or type(stack.name)~='string' or stack.name=='' then return false end
+    jobs[stack.name]=true
+    return true
   end
-  return '空闲处理器 '..free..'/'..total
+  for _,entry in pairs(me.getCpus()) do
+    total=total+1
+    if entry.busy==false then free=free+1
+    else
+      assert(entry.busy==true and entry.cpu)
+      local cpu=entry.cpu
+      local ok,out=pcall(function() return cpu.finalOutput() end)
+      if not ok or not record(out) then
+        -- 无合成监控器时查正在生产和待生产的输出，不能把已存材料当成订单。
+        local seen=false
+        for _,item in pairs(cpu.activeItems()) do assert(record(item));seen=true end
+        for _,item in pairs(cpu.pendingItems()) do assert(record(item));seen=true end
+        assert(seen)
+      end
+    end
+  end
+  assert(total>0)
+  return '空闲处理器 '..free..'/'..total,jobs
+end
+
+local function cpuInfo(me)
+  local ok,msg,jobs=pcall(readJobs,me)
+  if not ok then return '无法核对处理器，暂停下单',nil end
+  return msg,jobs
 end
 
 local function failureReason(reason)
@@ -276,11 +298,18 @@ local function observe(r, now)
     if failed then return '失败',why end
     if h.isComputing() then return '计算中' end
     if h.isCanceled() then return '取消' end
-    if h.isDone() then return '完成' end
+    local done,info=h.isDone()
+    if done and info then return '待核对' end
+    if done then return '完成' end
     return '合成中'
   end)
   if not ok then r.issue='状态异常'; return end
   r.issue=state
+  if state=='待核对' then
+    r.handle=nil
+    notice=r.label..'任务连接丢失，请核对后解锁'
+    return
+  end
   if state=='完成' or state=='失败' or state=='取消' then
     pending[r.name],r.handle,dirty=nil,nil,true
     r.retryAt=now+(state=='完成' and 0 or RETRY)
@@ -294,7 +323,11 @@ local function observe(r, now)
         log:close()
       end
     elseif state=='取消' then r.detail='任务已取消'
-    else r.detail=nil end
+    else
+      r.detail=nil
+      r.waitSince=now
+      pending[r.name]=true
+    end
     notice=r.label..'订单'..state..(r.detail and '  '..r.detail or '')
   end
 end
@@ -348,6 +381,7 @@ local function submit(me,r,automatic)
   if not writeConfig() then pending[r.name]=nil; return end
   if not automatic then resetRetry(r) end
   local amount=r.retryAmount or r.batch
+  r.before=r.stock
   r.autoRequest,r.baseBatch,r.sentAmount=automatic,r.batch,amount
   r.retryAmount=nil
   local sent,h=pcall(function() return recipe.request(amount) end)
@@ -371,7 +405,6 @@ local function poll()
     if not notice:find('网络') then notice='读取失败，请检查供电、频道和适配器' end
     return
   end
-  processors=cpuInfo(me)
   if online==false then notice='网络已恢复' end
   online=true
   local now=computer.uptime()
@@ -393,10 +426,21 @@ local function poll()
       return
     end
   end
+  local jobs
+  processors,jobs=cpuInfo(me)
   local queue={}
   for i,r in ipairs(rules) do
+    r.external=jobs and jobs[r.name]
+    if r.waitSince then
+      if jobs and not r.external and (r.stock>r.before or r.stock>=r.minimum and r.minimum>0) then
+        r.waitSince,pending[r.name],dirty=nil,nil,true
+      elseif now-r.waitSince>=60 then
+        r.waitSince=nil
+        notice=r.label..'未确认库存回流，请核对后解锁'
+      end
+    end
     if r.stock>=r.minimum or not r.enabled or not running then resetRetry(r) end
-    if r.craft and not pending[r.name] and r.batch>0 and now>=r.retryAt then
+    if jobs and not r.external and r.craft and not pending[r.name] and r.batch>0 and now>=r.retryAt then
       if r.issue~='完成' or now>r.retryAt then r.issue=nil end
       if (once and once==r) or (not once and running and r.enabled and r.stock<r.minimum) then
         r.position=i
@@ -407,13 +451,15 @@ local function poll()
   end
   if (dirty or saveFailed) and not writeConfig() then return end
   if edit or confirm then return end
+  if not jobs then notice=processors;return end
   table.sort(queue,function(a,b)
     if a.stock~=b.stock then return a.stock<b.stock end
     if a.priority~=b.priority then return a.priority>b.priority end
     return a.distance<b.distance
   end)
   if once then
-    if pending[once.name] then notice='已有任务，请勿重复提交'
+    if once.external then notice='处理器已有同种任务，未重复下单'
+    elseif pending[once.name] then notice='已有任务，请勿重复提交'
     elseif not once.craft then notice='未检测到该流体的样板'
     elseif once.batch<=0 then notice='请设置单次下单量'
     elseif cooldown(once)>0 then notice=once.label..'冷却中，还需 '..cooldown(once)..' 秒'
@@ -459,6 +505,8 @@ local function button(x, y, label, action, color)
 end
 
 local function status(r)
+  if r.waitSince then return '等回流',colors.amber end
+  if r.external and not pending[r.name] then return '已有单',colors.amber end
   if pending[r.name] then return r.handle and r.issue or '待核对',colors.amber end
   if not online then return '离线',colors.red end
   if r.issue then return r.issue,colors.amber end
@@ -535,7 +583,7 @@ local function draw()
           put(x+w-unicode.wlen(state),y,state,fg,bg)
           put(x,y+1,formatAmount(r.stock)..' / '..formatAmount(r.minimum),c.text,bg,w)
           if step>=5 then put(x,y+2,'每单 '..formatAmount(r.batch)..'  优先 '..r.priority,c.muted,bg,w) end
-          if step>=6 then put(x,y+3,(r.enabled and '自动开启' or '自动关闭')..(r.craft and '  ·  可下单' or ''),c.muted,bg,w) end
+          if step>=6 then put(x,y+3,(r.enabled and '自动开启' or '自动关闭')..(r.craft and not r.external and not pending[r.name] and '  ·  有样板' or ''),c.muted,bg,w) end
           gpu.setBackground(0x373C43)
           gpu.fill(x,y+lines-1,w,1,' ')
           local len=math.floor(w*ratio)
@@ -603,7 +651,7 @@ local function draw()
       if r.minimum==0 or r.batch==0 then notice='请先设置下限和单次下单量'
       else change(r,'enabled',not r.enabled) end
     end,c.amber)
-    if pending[r.name] and not r.handle then
+    if pending[r.name] and not r.handle and not r.waitSince then
       add('核对解锁',function() confirm='unlock' end,c.red)
     else
       add('立即下单',function()
