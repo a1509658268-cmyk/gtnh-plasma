@@ -282,6 +282,36 @@ for i=1,50 do poll() end
 assert(#orders==2)
 ]=])
 print('PASS cap: six duplicate CPUs, startup, manual, delayed visibility, lower cap, no free CPU')
+files['/home/plasma_manager.cfg']='#guardAuto=1\n'
+run([=[
+init();assert(not running and not grow)
+local a,b,c=rules[1],rules[2],rules[3]
+a.enabled=true;b.enabled=true
+a.minimum=100;b.minimum=150;c.minimum=10
+a.stock=100;b.stock=149
+snapshot={busy={},free=2}
+running=true;grow=true;increment=75;ceiling=200
+raiseTargets(0);assert(a.minimum==100)
+b.stock=300;pending[a.name]=true;raiseTargets(0);assert(a.minimum==100)
+pending[a.name]=nil;raiseTargets(0);assert(a.minimum==175 and b.minimum==200 and c.minimum==10)
+a.stock=400;raiseTargets(10);assert(a.minimum==175)
+raiseTargets(60);assert(a.minimum==200 and b.minimum==200)
+local calls=0
+local function cpu(id)
+ return {busy=true,cpu={isBusy=function()return true end,finalOutput=function()return {name=id} end,
+   cancel=function()calls=calls+1;return true end}}
+end
+local switched=cpu('plasma.iron')
+me.getCpus=function()return {cpu('plasma.boron'),cpu('plasma.boron'),switched,cpu('exciteddtcc'),cpu('plasma.lead'),{busy=true,cpu={}}} end
+previewCancel();assert(not running and #confirm.targets==3 and confirm.unknown==1 and calls==0)
+switched.cpu.finalOutput=function()return {name='other'} end
+width,height=72,25;local labels=screen(width,height);draw()
+local pt=labels['[确认]'];input('touch',pt[1],pt[2]);assert(calls==2 and not running)
+]=])
+run([=[
+init();assert(not running and grow and increment==75 and ceiling==200 and rules[1].minimum==200)
+]=])
+print('PASS growth, cap, persistence, guarded cancellation and changed output')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
