@@ -73,14 +73,24 @@ local function run(code)
 end
 run([=[
 init();poll()
-assert(online and #rules==17 and rules[16].stock==3e12)
+assert(online and #rules==137 and rules[16].stock==3e12)
+assert(byName['plasma.lead'].label=='铅等离子体' and byName['plasma.lead'].craft)
+assert(byName['plasma.helium_3'].label=='氦-3等离子体')
+assert(not rules[17].craft and not rules[17].enabled)
+assert(validId('silane-nitrogen plasma mixture'))
+for i,r in ipairs(rules) do assert(r.label~='其他流体' and (i<=16 or not r.index)) end
+width,height=160,50;screen(width,height);draw()
+input('touch',128,2);screen(width,height);draw()
+assert(filtered and page==2)
+input('touch',2,5);assert(selected==byName['plasma.lead'])
+filtered=false;page=1;selected=rules[1]
 assert(rules[1].priority==8 and rules[1].batch==1000)
 assert(rules[3].craft and rules[3].stock==0 and not rules[7].craft)
 assert(parseAmount('1.5K')==1500 and parseAmount('2m')==2e6 and parseAmount('3G')==3e9 and parseAmount('1T')==1e12)
 assert(trim('氦铁A',3)=='氦')
 for _,wh in ipairs({{72,25},{80,25},{106,33},{160,50}}) do
   width,height=wh[1],wh[2]
-  for i=1,3 do page=i;screen(width,height);draw() end
+  for i=1,18 do page=i;screen(width,height);draw() end
   page=1;edit={key='batch',text='1T'};screen(width,height);draw();edit=nil
 end
 local labels=screen(width,height);draw()
@@ -366,6 +376,21 @@ assert(not next(pending))
 ]=])
 print('PASS 0 active and 2 restored locks cleared after confirmation')
 print('PASS two live plus two locks, distinct jobs, delayed settlement, no duplicate')
+files['/home/plasma_manager.cfg']='plasma.lead\t98765\t1234\t1\t其他流体\n#priority=plasma.lead=6\n'
+run([=[
+init()
+local r=byName['plasma.lead']
+assert(#rules==137 and r.label=='铅等离子体' and r.minimum==98765 and r.batch==1234 and r.enabled and r.priority==6)
+local mix=byName['silane-nitrogen plasma mixture']
+mix.priority=9;pending[mix.name]=true
+assert(writeConfig())
+]=])
+run([=[
+init()
+local mix=byName['silane-nitrogen plasma mixture']
+assert(#rules==137 and mix.priority==9 and pending[mix.name] and byName['plasma.lead'].batch==1234)
+]=])
+print('PASS 137 entries, legacy label and settings, spaced fluid ID and lock')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
