@@ -70,7 +70,7 @@ local function findME()
 end
 
 local function validId(name)
-  return #name <= 120 and name:match('^[%w_.:%-]+$') ~= nil
+  return #name <= 120 and name:match('^[%w_.: %-]+$') ~= nil
 end
 
 local function addRule(name, label, minimum, batch, enabled)
@@ -98,9 +98,9 @@ local function loadConfig()
     return
   end
   for line in file:lines() do
-    local n, p = line:match('^#priority=([%w_.:%-]+)=(%d+)$')
+    local n, p = line:match('^#priority=([%w_.: %-]+)=(%d+)$')
     if n then priorities[n] = tonumber(p) end
-    local id = line:match('^#pending=([%w_.:%-]+)$')
+    local id = line:match('^#pending=([%w_.: %-]+)$')
     if id then pending[id] = true end
     limit = math.min(64, math.max(1, tonumber(line:match('^#limit=(%d+)$')) or limit))
     if line=='#auto=1' then notice='已升级并行保护，自动暂停，请核对旧单' end
@@ -131,12 +131,14 @@ local function saveConfig()
   if ok then ok,err=file:write(string.format('#grow=%d\n#step=%.0f\n#cap=%.0f\n',grow and 1 or 0,increment,ceiling)) end
   if ok then
     for _, rule in ipairs(rules) do
-      local label = rule.label:gsub('[\t\r\n]', ' ')
-      ok, err = file:write(string.format('%s\t%.0f\t%.0f\t%d\t%s\n',
-        rule.name, rule.minimum, rule.batch, rule.enabled and 1 or 0, label))
-      if ok then ok,err = file:write('#priority='..rule.name..'='..rule.priority..'\n') end
-      if ok and pending[rule.name] then ok,err = file:write('#pending='..rule.name..'\n') end
-      if not ok then break end
+      if not rule.rank or rule.enabled or rule.minimum~=0 or rule.batch~=0 or rule.priority~=1 or pending[rule.name] then
+        local label = rule.label:gsub('[\t\r\n]', ' ')
+        ok, err = file:write(string.format('%s\t%.0f\t%.0f\t%d\t%s\n',
+          rule.name, rule.minimum, rule.batch, rule.enabled and 1 or 0, label))
+        if ok then ok,err = file:write('#priority='..rule.name..'='..rule.priority..'\n') end
+        if ok and pending[rule.name] then ok,err = file:write('#pending='..rule.name..'\n') end
+        if not ok then break end
+      end
     end
   end
   if ok then ok, err = file:flush() end
@@ -191,6 +193,137 @@ local function parseAmount(input)
   return nil
 end
 local groups = {'一档基础','二档新增','三档新增','四档新增'}
+-- 2.9.2 存档流体注册表，去除空和无效占位。扩展项不设置 index，避免扩大批量取消范围。
+local catalog=[[
+entangled_quarkgluonplasma=纠缠夸克胶子等离子体
+plasma.advancednitinol=高级镍钛诺等离子体
+plasma.aluminium=铝等离子体
+plasma.antimony=锑等离子体
+plasma.ardite=阿迪特等离子体
+plasma.argon=氩等离子体
+plasma.arsenic=砷等离子体
+plasma.astraltitanium=星体钛等离子体
+plasma.barium=钡等离子体
+plasma.bedrockium=基岩等离子体
+plasma.beryllium=铍等离子体
+plasma.bromine=溴等离子体
+plasma.cadmium=镉等离子体
+plasma.caesium=铯等离子体
+plasma.californium=锎等离子体
+plasma.carbon=碳等离子体
+plasma.celestialtungsten=天体钨等离子体
+plasma.cerium=铈等离子体
+plasma.chlorine=氯等离子体
+plasma.chromaticglass=彩色玻璃等离子体
+plasma.chrome=铬等离子体
+plasma.cobalt=钴等离子体
+plasma.copper=铜等离子体
+plasma.cosmicneutronium=宇宙中子态素等离子体
+plasma.creon=创律合金等离子体
+plasma.curium=锔等离子体
+plasma.desh=戴斯等离子体
+plasma.deuterium=氘等离子体
+plasma.draconium=龙等离子体
+plasma.draconiumawakened=觉醒龙等离子体
+plasma.dragonblood=龙血等离子体
+plasma.dysprosium=镝等离子体
+plasma.erbium=铒等离子体
+plasma.europium=铕等离子体
+plasma.fermium=镄等离子体
+plasma.flerovium_gt5u=第114号元素等离子体
+plasma.fluorine=氟等离子体
+plasma.force=力量等离子体
+plasma.francium_gt5u=钫等离子体
+plasma.gadolinium=钆等离子体
+plasma.gallium=镓等离子体
+plasma.germanium=锗等离子体
+plasma.gold=金等离子体
+plasma.hafnium=铪等离子体
+plasma.helium_3=氦-3等离子体
+plasma.holmium=钬等离子体
+plasma.hydrogen=氢等离子体
+plasma.hypogen=海珀珍等离子体
+plasma.ichorium=灵宝等离子体
+plasma.indium=铟等离子体
+plasma.infinity=无尽等离子体
+plasma.iodine=碘等离子体
+plasma.iridium=铱等离子体
+plasma.krypton=氪等离子体
+plasma.lanthanum=镧等离子体
+plasma.lead=铅等离子体
+plasma.lithium=锂等离子体
+plasma.lutetium=镥等离子体
+plasma.magic=魔力等离子体
+plasma.magnesium=镁等离子体
+plasma.manganese=锰等离子体
+plasma.mercury=汞等离子体
+plasma.meteoriciron=陨铁等离子体
+plasma.molybdenum=钼等离子体
+plasma.naquadah=硅岩等离子体
+plasma.naquadria=超能硅岩等离子体
+plasma.neodymium=钕等离子体
+plasma.neon=氖等离子体
+plasma.neptunium=镎等离子体
+plasma.neutronium=中子等离子体
+plasma.oriharukon=奥利哈钢等离子体
+plasma.osmium=锇等离子体
+plasma.palladium=钯等离子体
+plasma.phosphorus=磷等离子体
+plasma.platinum=铂等离子体
+plasma.plutonium=钚-239等离子体
+plasma.plutonium238=钚-238等离子体
+plasma.plutonium241=钚-241等离子体
+plasma.polonium=钋等离子体
+plasma.potassium=钾等离子体
+plasma.praseodymium=镨等离子体
+plasma.promethium=钷等离子体
+plasma.protactinium=镤等离子体
+plasma.radium=镭等离子体
+plasma.redstone=红石等离子体
+plasma.rhenium=铼等离子体
+plasma.rhodium=铑等离子体
+plasma.rhugnor=鲁格诺等离子体
+plasma.rubidium=铷等离子体
+plasma.runite=虚恩等离子体
+plasma.ruthenium=钌等离子体
+plasma.samarium=钐等离子体
+plasma.scandium=钪等离子体
+plasma.selenium=硒等离子体
+plasma.silicon=生硅等离子体
+plasma.sixphasedcopper=六相铜等离子体
+plasma.sodium=钠等离子体
+plasma.strontium=锶等离子体
+plasma.tantalum=钽等离子体
+plasma.technetium=锝等离子体
+plasma.tellurium=碲等离子体
+plasma.terbium=铽等离子体
+plasma.thallium=铊等离子体
+plasma.thorium=钍等离子体
+plasma.thorium232=钍-232等离子体
+plasma.thulium=铥等离子体
+plasma.tritanium=三钛等离子体
+plasma.tritium=氚等离子体
+plasma.tungsten=钨等离子体
+plasma.uranium=铀-238等离子体
+plasma.uranium232=铀-232等离子体
+plasma.uranium233=铀-233等离子体
+plasma.uranium235=铀-235等离子体
+plasma.vanadium=钒等离子体
+plasma.xenon=氙等离子体
+plasma.ytterbium=镱等离子体
+plasma.yttrium=钇等离子体
+plasma.zirconium=锆等离子体
+quarkgluonplasma=简并夸克胶子等离子体
+redplasma=红色等离子体
+silane-nitrogen plasma mixture=硅烷-氮等离子混合物
+]]
+local function extraLabel(id,label)
+  if label=='' or label=='其他流体' or label:find('[a-zA-Z]') then
+    return '扩展 '..id:gsub('^plasma%.','')
+  end
+  return label
+end
+
 local function init()
   loadConfig()
   local ids = {'helium','iron','calcium','niobium','radon','nickel','boron','sulfur',
@@ -200,14 +333,21 @@ local function init()
     local r = addRule('plasma.'..id, labels[i])
     r.index = i
   end
+  local rank=16
+  for id,label in catalog:gmatch('([^=\n]+)=([^\n]+)') do
+    rank=rank+1
+    local r=addRule(id,label)
+    r.rank=rank
+  end
   table.sort(rules,function(a,b)
-    if a.index or b.index then return (a.index or 100) < (b.index or 100) end
+    local x,y=a.index or a.rank or math.huge,b.index or b.rank or math.huge
+    if x~=y then return x<y end
     return a.name < b.name
   end)
   for _,r in ipairs(rules) do
     r.restored=pending[r.name]
     r.priority = priorities[r.name] or 1
-    if not r.index and r.label:find('[a-zA-Z]') then r.label='其他流体' end
+    if not r.index and not r.rank then r.label=extraLabel(r.name,r.label) end
   end
   selected = rules[1]
 end
@@ -399,7 +539,7 @@ local function scan()
     if validId(id) and not id:match('^exciteddt') and (byName[id] or id:lower():find('plasma',1,true)
         or label:find('等离子',1,true) or label:lower():find('plasma',1,true)) then
       if not byName[id] then
-        addRule(id, (label=='' or label:find('[a-zA-Z]')) and '其他流体' or label)
+        addRule(id, extraLabel(id,label))
         dirty=true
       end
       local amount=tonumber(f.size or f.amount)
@@ -407,13 +547,14 @@ local function scan()
       stocks[id]={amount=amount,craft=f.isCraftable}
     end
   end
-  -- 样板与实存共用流体列表。对缺行的预设或旧配置再做精确查询。
+  -- 扩展目录中缺行且未配置的流体仅在选中时补查，避免逐轮查询百余种。
   for _,r in ipairs(rules) do
     local f=stocks[r.name]
     r.stock=f and f.amount or 0
     r.craft=f and f.craft==true
     if r.name:match('^exciteddt') then r.craft=false; r.enabled=false
-    elseif not f or f.craft==nil then
+    elseif (f and f.craft==nil) or (not f and
+      (not r.rank or r.enabled or r==selected or pending[r.name] or r.minimum>0 or r.batch>0)) then
       local ok,recipe=pcall(me.getCraftable,{name=r.name},'fluid')
       r.craft=ok and not not recipe
       if r.craft and not f then
@@ -700,6 +841,7 @@ local function accept()
   if k=='limit' then limit=n; writeConfig();nextPoll=0 else change(selected,k,n) end
 end
 
+local filtered=false
 local function draw()
   changed=false
   buttons={}
@@ -708,7 +850,14 @@ local function draw()
   gpu.fill(1,1,width,height,' ')
   local cols=math.min(4,math.floor(width/35))
   local span=math.floor(width/cols)
-  local pages=math.ceil(4/cols)+math.ceil((#rules-16)/(cols*4))
+  local view={}
+  for i,r in ipairs(rules) do
+    r.positionId=i
+    if not filtered or i<=16 or (r.stock or 0)>0 or r.craft or r.enabled or pending[r.name] then
+      view[#view+1]=r
+    end
+  end
+  local pages=math.ceil(4/cols)+math.ceil((#view-16)/(cols*4))
   page=math.max(1,math.min(page,pages))
   local start=page<=math.ceil(4/cols) and (page-1)*cols or 4+(page-math.ceil(4/cols)-1)*cols
   local step=math.min(7,math.floor((height-10)/4))
@@ -730,19 +879,23 @@ local function draw()
   else put(16,3,'处理器状态未知，禁止下单',c.amber) end
   button(width-20,1,'刷新',function() nextPoll=0 end,c.amber)
   button(width-11,1,'退出',function() running=false; writeConfig(); quitting=true end)
-  put(2,2,saveFailed and '保存失败，已暂停，请检查硬盘' or notice,c.amber,0,width-22)
+  put(2,2,saveFailed and '保存失败，已暂停，请检查硬盘' or notice,c.amber,0,width-35)
+  button(width-32,2,filtered and '显示全部' or '筛选扩展',function()
+    filtered=not filtered
+    page=math.ceil(4/cols)+1
+  end,c.accent)
   button(width-18,2,'上页',function() page=page-1 end)
   put(width-11,2,page..'/'..pages,c.text,0,5)
   button(width-5,2,'下页',function() page=page+1 end)
   for col=0,cols-1 do
     local g=start+col+1
     local x,w=col*span+2,span-2
-    if not (start<4 and g>4) and rules[4*g-3] then
+    if not (start<4 and g>4) and view[4*g-3] then
       local hue=({0x78CCFF,0x58E3BD,0xFFCB70,0xD6A4FF})[g] or c.accent
-      put(x,4,(groups[g] or '其他等离子体')..(g<=4 and '   /   累计 '..(g*4)..' 种' or ''),hue)
+      put(x,4,(groups[g] or (filtered and '库存与样板' or '扩展等离子体'))..(g<=4 and '   /   累计 '..(g*4)..' 种' or ''),hue)
       for j=1,4 do
         local i=(g-1)*4+j
-        local r=rules[i]
+        local r=view[i]
         if r then
           local y=5+(j-1)*step
           local bg=r==selected and c.selected or c.panel
@@ -751,7 +904,7 @@ local function draw()
           local ink=ratio>=1 and 0x2AD888 or ratio>=0.5 and 0xF7BB48 or 0xF55D76
           gpu.setBackground(bg)
           gpu.fill(x,y,w,lines,' ')
-          put(x,y,string.format('%02d ',i)..r.label..(i<=16 and '等离子体' or ''),r==selected and hue or c.text,bg,w-10)
+          put(x,y,string.format('%02d ',r.positionId)..r.label..(i<=16 and '等离子体' or ''),r==selected and hue or c.text,bg,w-10)
           put(x+w-unicode.wlen(state),y,state,fg,bg)
           put(x,y+1,formatAmount(r.stock)..' / '..formatAmount(r.minimum),c.text,bg,w)
           if step>=5 then put(x,y+2,'每单 '..formatAmount(r.batch)..'  优先 '..r.priority,c.muted,bg,w) end
@@ -760,7 +913,7 @@ local function draw()
           gpu.fill(x,y+lines-1,w,1,' ')
           local len=math.floor(w*ratio)
           if len>0 then gpu.setBackground(ink); gpu.fill(x,y+lines-1,len,1,' ') end
-          for line=y,y+lines-1 do hit(x,line,w,function() selected=r end) end
+          for line=y,y+lines-1 do hit(x,line,w,function() selected=r; nextPoll=0 end) end
         end
       end
     end
@@ -903,7 +1056,6 @@ local ok,err=xpcall(function()
       if selected.displayWait~=left then selected.displayWait=left; changed=true end
     end
     if changed then
-      for i,r in ipairs(rules) do r.positionId=i end
       if buffer then gpu.setActiveBuffer(buffer) end
       draw()
       if buffer then gpu.setActiveBuffer(0); gpu.bitblt(0,1,1,width,height,buffer,1,1) end
