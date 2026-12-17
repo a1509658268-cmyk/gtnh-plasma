@@ -56,9 +56,11 @@ end
 -- LSС rebalances at 6000 ticks. Wireless hatches refill every 2000 ticks.
 -- Track transfer events separately from the 100-tick physical output estimate.
 local details,instant=false,false
-local bins,first,last,prev,wireSum,netSum,flow,mark,errCount,start
+local bins,first,last,prev,wireSum,netSum,flow,mark,skipped,start
+local gaps,missing
 local function reset()
-  bins,first,last,prev,wireSum,netSum,flow,mark,errCount,start={},1,0,nil,0,0,nil,nil,0,nil
+  gaps,missing=0,false
+  bins,first,last,prev,wireSum,netSum,flow,mark,skipped,start={},1,0,nil,0,0,nil,nil,0,nil
 end
 reset()
 local function sample(x,t)
@@ -66,20 +68,26 @@ local function sample(x,t)
   local b=x and x.balance
   local out=x and tonumber(x["avg_eu_out.sec"])
   local input=x and tonumber(x["avg_eu_in.sec"])
-  if not b or not out then reset() return r,0 end
-  if prev and (t-prev.t>=100 or t<=prev.t) then reset() end
+  if not b or not out then missing=true end
+  if not b or not out or (prev and t<=prev.t) then
+    return r,start and math.max(0,t-start)/20 or 0
+  end
   local now={t=t,b=b,out=out,input=input,stored=x.stored}
-  local function save()
+  local function save(at)
     last=last+1
-    bins[last]={t=t,w=wireSum,n=netSum,bad=errCount}
+    bins[last]={t=at or t,w=wireSum,n=netSum,bad=skipped,gap=gaps}
   end
   if not prev then
+    missing=false
     prev,start=now,t
     save()
     return r,0
   end
   local dt=t-prev.t
-  local gain=diff(b,prev.b)
+  local gap=missing or dt>=100
+  missing=false
+  if gap then mark=nil end
+  local gain=gap and 0 or diff(b,prev.b)
   local drop=now.stored and prev.stored and diff(prev.stored,now.stored)
   local rise=(out-prev.out)*100
   local back=input and prev.input and (input-prev.input)*100 or 0
@@ -89,7 +97,7 @@ local function sample(x,t)
   local function matches(step,delta)
     return delta and delta>0 and step>0 and math.abs(step-delta)<=step*0.25+100
   end
-  if not mark then
+  if not gap and not mark then
     if rise>0 and (gain>0 or (gain<=0 and matches(rise,drop) and
         (rise>prev.out*100 or (flow and math.abs(t-flow.t-6000)<60)))) then
       transfer=rise
@@ -104,12 +112,18 @@ local function sample(x,t)
   local used=transfer-gain
   if used<0 and used>=-100 and transfer>0 then used=0 end
   if transfer~=0 or gain>0 then flow={amount=transfer,gain=gain,used=used,t=t} end
-  if used<0 then errCount=errCount+1 end
-  wireSum=wireSum+direct*dt
-  netSum=netSum+used
+  -- Save both edges so a moving cutoff excludes only the overlapping ticks.
+  if gap or used<0 then
+    if bins[last].t<prev.t then save(prev.t) end
+    skipped=skipped+dt
+    if gap then gaps=gaps+dt end
+  else
+    netSum=netSum+used
+  end
+  if not gap then wireSum=wireSum+direct*dt end
   prev=now
   -- Keep sparse checkpoints and both sides of each network event.
-  if t-bins[last].t>=100 or gain~=0 or transfer~=0 then save() end
+  if gap or t-bins[last].t>=100 or gain~=0 or transfer~=0 then save() end
   while first<last and bins[first+1].t<=t-72000 do
     bins[first]=nil
     first=first+1
@@ -122,14 +136,18 @@ local function sample(x,t)
       local mid=math.ceil((l+r)/2)
       if bins[mid].t<=cutoff then l=mid else r=mid-1 end
     end
-    local old,nextBin=bins[l],bins[l+1] or {w=wireSum,t=t}
-    local base=old.w+(nextBin.w-old.w)*(cutoff-old.t)/(nextBin.t-old.t)
-    local w=(wireSum-base)/age
-    if old.bad~=errCount then return {nil,w,nil} end
-    local n=(netSum-old.n)/age
-    return {w+n,w,n}
+    local old,nextBin=bins[l],bins[l+1] or {w=wireSum,t=t,bad=skipped,gap=gaps}
+    local fraction=(cutoff-old.t)/(nextBin.t-old.t)
+    local base=old.w+(nextBin.w-old.w)*fraction
+    local missed=skipped-old.bad-math.floor((nextBin.bad-old.bad)*fraction+0.5)
+    local offline=gaps-old.gap-math.floor((nextBin.gap-old.gap)*fraction+0.5)
+    if offline>=age then return {partial=true} end
+    local w=(wireSum-base)/(age-offline)
+    if missed>=age then return {nil,w,nil,partial=true} end
+    local n=(netSum-old.n)/(age-missed)
+    return {w+n,w,n,partial=missed>0}
   end
-  r[1]=window(instant and dt or math.min(2000,t-start))
+  if not gap then r[1]=window(instant and dt or math.min(2000,t-start)) end
   r[2],r[3]=window(6000),window(72000)
   return r,(t-start)/20
 end
@@ -251,6 +269,7 @@ local function translate(id,raw)
   if raw:find("[\128-\255]") then return raw end
   return byId[id] or raw
 end
+local source
 local function scan()
   devices={}
   card=c.list("tps_card",true)()
@@ -266,7 +285,7 @@ local function scan()
   local old=addr
   addr=devices[1]
   for _,a in ipairs(devices) do if a==old then addr=a end end
-  if addr~=old then reset() end
+  if addr and addr~=source then source=addr reset() end
   scanAt=pc.uptime()+30
 end
 local bg,white,muted,cyan,green,gold,red=0x101924,0xEDF4FF,0x9FB2C8,0x54DAEF,0x69E5AC,0xFFCF70,0xFF897F
@@ -311,7 +330,12 @@ local function draw()
   local function row(y,label,a,b,d,color)
     line(y,fit(label,15)..fit(a,col)..fit(b,col)..d,color)
   end
-  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A",instant and "当前" or "近100秒","5 分钟平均","1 小时平均",muted)
+  local partial=false
+  local function title(i,label)
+    if r[i] and r[i].partial then partial=true return label.."*" end
+    return label
+  end
+  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A",title(1,instant and "当前" or "近100秒"),title(2,"5 分钟平均"),title(3,"1 小时平均"),muted)
   local function power(i,label,color)
     local function value(j) return fmt(r[j] and r[j][i]) end
     row(i+3,label,value(1),value(2),value(3),color)
@@ -327,7 +351,7 @@ local function draw()
   end
   line(7,x.balance and ("无线余额   "..x.balance.." EU") or
     (addr and "无线余额不可读，请检查电容主控和无线电网" or "用适配器紧贴超级电容主控，接入 OC 后按 R"),cyan)
-  local hint=not r[1] and "等待采样" or not r[1][1] and "未识别充电" or not instant and age<100 and "未满100秒" or "估算"
+  local hint=partial and "*已跳过异常" or not r[1] and "等待采样" or not r[1][1] and "未识别充电" or not instant and age<100 and "未满100秒" or "估算"
   line(8,string.format("%s   已采集 %02d:%02d   I 实时/均值  T 转账明细",hint,math.floor(age/60),math.floor(age%60)),muted)
   line(9,"维度负载    按每 tick 用时排序                 "..page.." / "..pages,cyan,0x19344B)
   line(10,fit("ID",10)..fit("维度",w-40)..fit("毫秒/t",14).."折算 TPS",muted)
@@ -369,7 +393,7 @@ local ok,err=pcall(function()
         elseif code==19 then scanAt=0 cache={}
         elseif code==46 and #devices>1 then
           for i,a in ipairs(devices) do
-            if a==addr then addr=devices[i%#devices+1] break end
+            if a==addr then addr=devices[i%#devices+1] source=addr break end
           end
           reset()
         end
