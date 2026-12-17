@@ -38,6 +38,8 @@ local fluids={{name='plasma.helium',size=0,isCraftable=true},
   {name='plasma.iron',amount=100,isCraftable=true},
   {name='plasma.tin',size=3e12,isCraftable=true},
   {name='plasma.lead',label='铅等离子体',size=0,isCraftable=true},
+  {name='plasma.gold',size=42,isCraftable=true},
+  {name='plasma.helium_3',size=0,isCraftable=true},
   {name='exciteddtcc',size=0,isCraftable=true}}
 local me={getCpus=function()return {{busy=false},{busy=false}} end,address='abc',getStoredPower=function()return 100 end,
   getFluidsInNetwork=function()assert(not down); return fluids end,
@@ -73,10 +75,10 @@ local function run(code)
 end
 run([=[
 init();poll()
-assert(online and #rules==137 and rules[16].stock==3e12)
+assert(online and #rules==31 and rules[16].stock==3e12)
 assert(byName['plasma.lead'].label=='铅等离子体' and byName['plasma.lead'].craft)
-assert(byName['plasma.helium_3'].label=='氦-3等离子体')
-assert(not rules[17].craft and not rules[17].enabled)
+assert(not byName['plasma.helium_3'] and not byName['plasma.gold'] and byName['plasma.fermium'])
+assert(not rules[18].craft and not rules[17].enabled)
 assert(validId('silane-nitrogen plasma mixture'))
 for i,r in ipairs(rules) do assert(r.label~='其他流体' and (i<=16 or not r.index)) end
 width,height=160,50;screen(width,height);draw()
@@ -380,17 +382,17 @@ files['/home/plasma_manager.cfg']='plasma.lead\t98765\t1234\t1\t其他流体\n#p
 run([=[
 init()
 local r=byName['plasma.lead']
-assert(#rules==137 and r.label=='铅等离子体' and r.minimum==98765 and r.batch==1234 and r.enabled and r.priority==6)
-local mix=byName['silane-nitrogen plasma mixture']
-mix.priority=9;pending[mix.name]=true
+assert(#rules==31 and r.label=='铅等离子体' and r.minimum==98765 and r.batch==1234 and r.enabled and r.priority==6)
 assert(writeConfig())
 ]=])
+files['/home/plasma_manager.cfg']=files['/home/plasma_manager.cfg']..'plasma.gold\t100\t50\t1\t旧配置\n#pending=plasma.gold\n#priority=plasma.gold=9\n'
 run([=[
-init()
-local mix=byName['silane-nitrogen plasma mixture']
-assert(#rules==137 and mix.priority==9 and pending[mix.name] and byName['plasma.lead'].batch==1234)
+init();poll()
+assert(#rules==31 and not byName['plasma.gold'] and not pending['plasma.gold'] and byName['plasma.lead'].batch==1234)
+assert(writeConfig())
 ]=])
-print('PASS 137 entries, legacy label and settings, spaced fluid ID and lock')
+assert(files['/home/plasma_manager.cfg']:find('plasma.gold\t100\t50\t1',1,true))
+print('PASS 31 fusion outputs, excluded patterns, archived config and locks')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
