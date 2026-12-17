@@ -107,7 +107,94 @@ local function tps(ms)
   return string.format("%.2f",1000/math.max(50,ms))
 end
 local card,devices,addr,scanAt=nil,{},nil,0
-local names={[0]="主世界",[-1]="下界",[1]="末地"}
+local names={}
+local byId,byName={},{}
+local function dim(id,key,zh)
+  byId[id],byName[key]=zh,zh
+end
+dim(-1,"nether","下界")
+dim(0,"overworld","主世界")
+dim(1,"theend","末地")
+dim(2,"spectre","幽灵维度")
+dim(7,"twilightforest","暮色森林")
+dim(25,"makemake","鸟神星")
+dim(26,"overworldorbitstatic","地球空间站")
+dim(27,"overworldorbit","地球空间站")
+dim(28,"moon","月球")
+dim(29,"mars","火星")
+dim(30,"asteroids","小行星带")
+dim(31,"centauribb","半人马Bb")
+dim(32,"barnardac","巴纳德C")
+dim(33,"kuiperbelt","柯伊伯带")
+dim(34,"marsorbit","火星空间站")
+dim(35,"europa","木卫二")
+dim(36,"io","木卫一")
+dim(37,"mercury","水星")
+dim(38,"phobos","火卫一")
+dim(39,"venus","金星")
+dim(40,"deimos","火卫二")
+dim(41,"enceladus","土卫二")
+dim(42,"ceres","谷神星")
+dim(43,"ganymede","木卫三")
+dim(44,"titan","土卫六")
+dim(45,"callisto","木卫四")
+dim(46,"oberon","天卫四")
+dim(47,"proteus","海卫八")
+dim(48,"triton","海卫一")
+dim(49,"pluto","冥王星")
+dim(50,"outerlands","外域")
+dim(51,"uranus","天王星")
+dim(52,"uranusorbit","天王星空间站")
+dim(53,"uranusorbitstatic","天王星空间站")
+dim(55,"dreamworld","梦境世界")
+dim(56,"torment","苦痛之地")
+dim(60,"bedrock","基岩维度")
+dim(63,"ross128ba","罗斯128ba")
+dim(64,"ross128b","罗斯128b")
+dim(70,"mirror","镜像世界")
+dim(71,"jupiter","木星")
+dim(72,"jupiterorbit","木星空间站")
+dim(73,"jupiterorbitstatic","木星空间站")
+dim(74,"neptune","海王星")
+dim(75,"neptuneorbit","海王星空间站")
+dim(76,"neptuneorbitstatic","海王星空间站")
+dim(77,"saturn","土星")
+dim(78,"saturnorbit","土星空间站")
+dim(79,"saturnorbitstatic","土星空间站")
+dim(80,"marsorbitstatic","火星空间站")
+dim(81,"barnardae","巴纳德E")
+dim(82,"barnardaf","巴纳德F")
+dim(83,"haumea","妊神星")
+dim(84,"vegab","织女一B")
+dim(85,"tcetie","鲸鱼座T星E")
+dim(86,"miranda","天卫五")
+dim(87,"venusorbit","金星空间站")
+dim(88,"venusorbitstatic","金星空间站")
+dim(90,"neper","奈普尔")
+dim(91,"maahes","马赫斯")
+dim(92,"anubis","阿努比斯")
+dim(93,"horus","荷鲁斯")
+dim(94,"seth","赛特")
+dim(95,"mehen","梅亨")
+dim(100,"deepdark","深暗之地")
+dim(112,"lastmillenium","末千年")
+local aliases={thetwilightforest=7,thedeepdark=100,thelastmillenium=112,lastmillennium=112,
+  theouterlands=50,["end"]=1,thenether=-1,iojupiter=36,ganymed=43,barnarda2=32,
+  barnarda4=81,barnarda5=82,vega1=84,spacestationoverworld=27,earth=0}
+local function translate(id,raw)
+  if not raw or raw=="" then return byId[id] or "未知维度" end
+  local key=raw:lower():gsub("§.",""):gsub("[%s%p]","")
+  local n=key:match("^personalworld(%d+)$") or key:match("^personalspace(%d+)$")
+  if n then return "个人空间 "..n end
+  local station=key:match("^spacestation(%d*)$") or key:match("^spacestationoverworld(%d+)$")
+  if station then return (byId[id] or "空间站").." "..station end
+  if key:match("^mothership%d*$") then return "母舰 "..key:match("%d*$") end
+  local simple=key:gsub("^planet",""):gsub("^moon(.+)","%1"):gsub("^dimension",""):gsub("name$","")
+  local known=byName[key] or byName[simple] or byId[aliases[key] or aliases[simple]]
+  if known then return known end
+  if raw:find("[\128-\255]") then return raw end
+  return byId[id] or raw
+end
 local function scan()
   devices={}
   card=c.list("tps_card",true)()
@@ -186,10 +273,11 @@ local function draw()
     if d then
       local id=d.id
       if not names[id] and budget>0 then
-        names[id]=call(card,"getNameForDim",id) or "未知"
+        local raw=call(card,"getNameForDim",id)
+        names[id]=translate(id,raw)
         budget=budget-1
       end
-      line(10+i,fit(id,10)..fit(names[id] or "...",w-40)..fit(string.format("%.3f",d.ms),14)..tps(d.ms),
+      line(10+i,fit(id,10)..fit(names[id] or byId[id] or "...",w-40)..fit(string.format("%.3f",d.ms),14)..tps(d.ms),
         d.ms>50 and red or d.ms>=10 and gold or white)
     else line(10+i,i==1 and "暂无维度数据" or "",muted) end
   end
