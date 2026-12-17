@@ -393,6 +393,59 @@ assert(writeConfig())
 ]=])
 assert(files['/home/plasma_manager.cfg']:find('plasma.gold\t100\t50\t1',1,true))
 print('PASS 31 fusion outputs, excluded patterns, archived config and locks')
+files['/home/plasma_manager.cfg']=''
+run([=[
+init()
+local z,lead=rules[10],byName['plasma.lead']
+local free={busy=false}
+local cpus={free,free}
+me.getCpus=function()return cpus end
+me.getFluidsInNetwork=function()
+  return {{name=z.name,size=671631000,isCraftable=true},{name=lead.name,size=0,isCraftable=true}}
+end
+local sent=0
+me.getCraftable=function(filter)return {request=function()
+  sent=sent+1;assert(filter.name==lead.name);return {isComputing=function()return true end,hasFailed=function()return false end}
+end}end
+running=true;grow=true;increment=1e7;ceiling=1e9
+z.enabled=true;z.minimum=661e6;z.batch=20e6
+lead.enabled=true;lead.minimum=1e8;lead.batch=1e6
+pending[z.name]=true;pending[lead.name]=true
+tick(9000,false);poll()
+tick(9015,false);poll()
+assert(z.released and z.minimum==671e6 and lead.minimum==1e8 and sent==0,'released locks blocked growth')
+cpus={{busy=true,cpu={}},free};tick(9029,false);poll()
+cpus={free,free};tick(9030,false);poll()
+assert(pending[z.name] and sent==0)
+cpus={{busy=true,cpu={finalOutput=function()return {name=lead.name} end}},free}
+tick(9060,false);poll()
+assert(not pending[z.name] and z.enabled and pending[lead.name] and sent==0,'untracked lock did not clear')
+tick(9075,false);poll()
+assert(z.minimum==681e6 and lead.minimum==1e8 and sent==0)
+z.enabled=false
+cpus={free,free};tick(9080,false);poll();tick(9110,false);poll()
+assert(sent==1 and lead.handle and lead.enabled and lead.minimum==1e8)
+tick(9200,false);poll();assert(sent==1 and lead.handle and pending[lead.name])
+]=])
+files['/home/plasma_manager.cfg']=''
+run([=[
+init()
+local zinc,lead=rules[10],rules[17]
+snapshot={busy={},free=21,unknown=0,finals={}}
+running=true;grow=true;increment=10;ceiling=1000
+zinc.enabled=true;zinc.minimum=100;zinc.stock=200
+lead.enabled=true;lead.minimum=100;lead.stock=200
+raiseTargets(0)
+assert(zinc.minimum==110 and lead.minimum==100)
+zinc.enabled=false;raiseTargets(60);assert(lead.minimum==100)
+pending[zinc.name]=true
+reconcile(zinc,0)
+snapshot.busy={{names={}}};reconcile(zinc,31)
+assert(pending[zinc.name] and not zinc.clearSince)
+snapshot.busy={};reconcile(zinc,40);reconcile(zinc,69);assert(pending[zinc.name])
+reconcile(zinc,70);assert(not pending[zinc.name] and not zinc.enabled)
+]=])
+print('PASS zinc unlock, CPU uncertainty, expansion fixed targets and automatic refill')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
