@@ -57,9 +57,9 @@ end
 -- Track transfer events separately from the 100-tick physical output estimate.
 local details,instant=false,false
 local bins,first,last,prev,wireSum,netSum,flow,mark,skipped,start
-local gaps,missing
+local gaps,missing,events,lastDebit
 local function reset()
-  gaps,missing=0,false
+  gaps,missing,events,lastDebit=0,false,{},nil
   bins,first,last,prev,wireSum,netSum,flow,mark,skipped,start={},1,0,nil,0,0,nil,nil,0,nil
 end
 reset()
@@ -91,29 +91,50 @@ local function sample(x,t)
   local drop=now.stored and prev.stored and diff(prev.stored,now.stored)
   local rise=(out-prev.out)*100
   local back=input and prev.input and (input-prev.input)*100 or 0
-  local transfer=0
+  local transfer,uncertain=0,false
   if mark and t-mark.t>=100 then mark=nil end
   -- A debit can mask a simultaneous upload. Check the capacitor drop too.
   local function matches(step,delta)
     return delta and delta>0 and step>0 and math.abs(step-delta)<=step*0.25+100
   end
+  -- A rise in the rolling output also includes changes in physical load.
+  -- Never turn that rise alone into a wireless debit.
+  local scheduled=lastDebit and math.abs(t-lastDebit-2000)<60
   if not gap and not mark then
-    if rise>0 and (gain>0 or (gain<=0 and matches(rise,drop) and
-        (rise>prev.out*100 or (flow and math.abs(t-flow.t-6000)<60)))) then
+    if gain<0 and back>0 and ((drop and matches(back,-drop)) or matches(back,-gain)) then
+      -- A reverse transfer slightly larger than the debit used to charge
+      -- the entire refill as wireless consumption.
+      transfer=-back
+      uncertain=not (drop and matches(back,-drop)) or back > -gain+100
+      mark={t=t}
+    elseif rise>0 and (gain>0 or (matches(rise,drop) and
+        (gain<0 or scheduled) and (rise>prev.out*100 or (flow and math.abs(t-flow.t-6000)<60)))) then
       transfer=rise
       mark={t=t,base=prev.out}
-    elseif gain<0 and back>0 and drop and matches(back,-drop) and back<=-gain*1.01+100 then
-      transfer=-math.min(back,-gain)
-      mark={t=t}
+      -- Require corroboration for a residual attributed to simultaneous use.
+      if rise>gain+100 and gain>=0 then
+        local residual=rise-gain
+        uncertain=not matches(rise,drop) or
+          (not scheduled and math.abs(drop-rise)>math.max(100,residual*0.5))
+      end
+    elseif gain<0 and drop and matches(-gain,-drop) and back>0 then
+      uncertain=true
     end
   end
   -- Until the 100-tick spike expires, use the last clean wired reading.
   local direct=mark and mark.base or out
   local used=transfer-gain
   if used<0 and used>=-100 and transfer>0 then used=0 end
-  if transfer~=0 or gain>0 then flow={amount=transfer,gain=gain,used=used,t=t} end
+  local bad=uncertain or used<0
+  if transfer~=0 or gain~=0 then
+    local entry={amount=transfer,gain=gain,used=used,t=t,bad=bad}
+    if transfer~=0 or gain>0 then flow=entry end
+    if not bad and used>0 then lastDebit=t end
+    table.insert(events,1,entry)
+    if #events>64 then table.remove(events) end
+  end
   -- Save both edges so a moving cutoff excludes only the overlapping ticks.
-  if gap or used<0 then
+  if gap or bad then
     if bins[last].t<prev.t then save(prev.t) end
     skipped=skipped+dt
     if gap then gaps=gaps+dt end
@@ -145,7 +166,7 @@ local function sample(x,t)
     local w=(wireSum-base)/(age-offline)
     if missed>=age then return {nil,w,nil,partial=true} end
     local n=(netSum-old.n)/(age-missed)
-    return {w+n,w,n,partial=missed>0}
+    return {w+n,w,n,partial=missed>0,ticks=age-missed}
   end
   if not gap then r[1]=window(instant and dt or math.min(2000,t-start)) end
   r[2],r[3]=window(6000),window(72000)
@@ -157,6 +178,10 @@ local volts={1,8,32,128,512,2048,8192,32768,131072,524288,2097152,8388608,335544
 local unit=1
 local function switch(step)
   unit=(unit-1+step)%#units+1
+end
+local function energy(n)
+  if math.abs(n)<1e12 then return string.format("%.0f",n) end
+  return string.format("%.7g",n)
 end
 local function fmt(n)
   if unit~=1 then
@@ -308,7 +333,8 @@ local page,rows=1,h-12
 local function draw()
   if pc.uptime()>=scanAt then scan() end
   local x=parse(call(addr,"getSensorInformation")) or {}
-  local r,age=sample(x,math.floor(pc.uptime()*20+0.5))
+  local tick=math.floor(pc.uptime()*20+0.5)
+  local r,age=sample(x,tick)
   local ms=tonumber(call(card,"getOverallTickTime") or "")
   local dims=call(card,"getAllTickTimes")
   local list={}
@@ -335,15 +361,16 @@ local function draw()
     if r[i] and r[i].partial then partial=true return label.."*" end
     return label
   end
-  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A",title(1,instant and "当前" or "近100秒"),title(2,"5 分钟平均"),title(3,"1 小时平均"),muted)
+  if not details then row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A",title(1,instant and "当前" or "近100秒"),title(2,"5 分钟平均"),title(3,"1 小时平均"),muted) end
   local function power(i,label,color)
     local function value(j) return fmt(r[j] and r[j][i]) end
     row(i+3,label,value(1),value(2),value(3),color)
   end
   if details then
-    line(4,"最近转账估算 (EU)    "..(flow and (flow.amount==0 and "未识别来源" or flow.amount>0 and "电容转入无线" or "无线回充电容") or "等待转账"),green)
-    line(5,flow and ("转入无线 "..fmt(flow.amount).."    余额变化 "..fmt(flow.gain)) or "尚未识别到转账",white)
-    line(6,flow and ("同期无线消耗 "..(flow.used>=0 and fmt(flow.used) or "无法拆分").." EU") or "按 T 返回耗电",gold)
+    line(3,"无线结算明细   /   电量单位 EU",muted)
+    line(4,"最近转账估算    "..(flow and (flow.amount==0 and "未识别来源" or flow.amount>0 and "电容转入无线" or "无线回充电容") or "等待转账"),green)
+    line(5,flow and ("转入无线 "..energy(flow.amount).."    余额变化 "..energy(flow.gain)) or "尚未识别到转账",white)
+    line(6,flow and ("同期无线消耗 "..(not flow.bad and (energy(flow.used).." EU") or "无法拆分，已跳过")) or "按 T 返回耗电",gold)
   else
     power(1,"总耗电",green)
     power(2,"电容直供",white)
@@ -353,6 +380,33 @@ local function draw()
     (addr and "无线余额不可读，请检查电容主控和无线电网" or "用适配器紧贴超级电容主控，接入 OC 后按 R"),cyan)
   local hint=partial and "*已跳过异常" or not r[1] and "等待采样" or not r[1][1] and "未识别充电" or not instant and age<100 and "未满100秒" or "估算"
   line(8,string.format("%s   已采集 %02d:%02d   I 实时/均值  T 转账明细",hint,math.floor(age/60),math.floor(age%60)),muted)
+  if details then
+    local bills={}
+    for _,e in ipairs(events) do
+      if tick-e.t<6000 then bills[#bills+1]=e end
+    end
+    table.sort(bills,function(a,b)
+      if a.bad~=b.bad then return not a.bad end
+      return a.used>b.used
+    end)
+    local denom=r[2] and r[2].ticks
+    line(9,"近5分钟无线记录  /  按计入电量排序    最近64笔",cyan,0x19344B)
+    local wid=math.floor((w-11)/3)
+    local function bill(i,k,a,b,d,color)
+      line(i,fit(k,10)..fit(a,wid)..fit(b,wid)..d,color)
+    end
+    bill(10,"时间","余额变化 EU","计入 EU","均值贡献",muted)
+    for i=1,rows do
+      local e=bills[i]
+      if e then
+        bill(10+i,math.floor((tick-e.t)/20).."秒前",energy(e.gain),e.bad and "跳过" or energy(e.used),
+          e.bad and "--" or denom and fmt(e.used/denom) or "未满5分钟",e.bad and gold or white)
+      else line(10+i,i==1 and "尚无记录" or "",muted) end
+    end
+    line(h-1,"贡献单位 "..(unit==1 and "EU/t" or units[unit].." A").."   T 返回监控",muted)
+    line(h,"U UEV切换  B/V 换档  Q 退出",cyan,0x19344B)
+    return pages
+  end
   line(9,"维度负载    按每 tick 用时排序                 "..page.." / "..pages,cyan,0x19344B)
   line(10,fit("ID",10)..fit("维度",w-40)..fit("毫秒/t",14).."折算 TPS",muted)
   local budget=2
