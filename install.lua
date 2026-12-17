@@ -242,7 +242,6 @@ local function init()
   end
   loadConfig()
   for _,r in ipairs(rules) do
-    r.restored=pending[r.name]
     r.priority = priorities[r.name] or 1
   end
   selected = rules[1]
@@ -397,7 +396,7 @@ local function observe(r, now)
   r.issue=state
   if state=='待核对' then
     r.handle=nil
-    notice=r.label..'任务连接丢失，请核对后解锁'
+    notice=r.label..'任务连接丢失，正在自动核对'
     return
   end
   if state=='完成' or state=='失败' or state=='取消' then
@@ -463,7 +462,7 @@ local function submit(me,r,automatic)
   if not ok or not recipe then
     r.craft=false; notice='未找到流体样板'; return
   end
-  r.released,r.absentAt,r.trackedStock,r.restored,r.clearSince=nil,nil,nil,nil,nil
+  r.released,r.absentAt,r.trackedStock,r.clearSince=nil,nil,nil,nil
   pending[r.name]=true
   if not writeConfig() then pending[r.name]=nil; return end
   if not automatic then resetRetry(r) end
@@ -480,13 +479,14 @@ local function submit(me,r,automatic)
   notice=(automatic and '自动' or '手动')..r.label..'下单 '..formatAmount(amount)..' 升  库存 '..formatAmount(r.stock)..' / '..formatAmount(r.minimum)
 end
 
--- 只有所有启用项已达标且没有未决任务时，才提高下一轮目标。
+-- 升限仅检查首页已启用的燃料原料，已释放的旧锁仍阻止同品种重复下单。
 local function raiseTargets(now)
-  if not grow or not running or edit or confirm or now<nextRaise or next(pending)
+  if not grow or not running or edit or confirm or now<nextRaise
       or increment<=0 or ceiling<=0 or not snapshot then return end
   local changes={}
   for _,r in ipairs(rules) do
-    if r.enabled then
+    if r.index and r.enabled then
+      if pending[r.name] and not r.released then return end
       if not r.stock or r.minimum<=0 or r.stock<r.minimum or r.external then return end
       if r.minimum<ceiling then changes[r]=r.minimum end
     end
@@ -498,7 +498,7 @@ local function raiseTargets(now)
     return
   end
   nextRaise=now+60
-  notice='全部达标，已提高库存下限，本轮增加至多 '..formatAmount(increment)..' 升'
+  notice='启用的燃料原料已达标，本轮下限增加至多 '..formatAmount(increment)..' 升'
 end
 
 -- 取消只看最终输出。中间产物和待生产清单都不能证明订单目标。
@@ -541,7 +541,11 @@ local function cancelTargets(plan)
 end
 -- 丢失句柄时，流体锁和并行名额分开处理。不可读的扫描不算作离线证据。
 local function reconcile(r,now)
-  if not pending[r.name] or r.handle or r.waitSince then return end
+  if not pending[r.name] then return end
+  if r.handle and r.issue~='状态异常' then
+    r.clearSince,r.absentAt=nil,nil
+    return
+  end
   if not snapshot or snapshot.unknown>0 then r.absentAt=nil;r.clearSince=nil;return end
   if r.external then
     r.absentAt,r.released,r.clearSince=nil,nil,nil
@@ -554,15 +558,18 @@ local function reconcile(r,now)
     if not task.final then exact=false;break end
   end
   if exact then r.clearSince=r.clearSince or now else r.clearSince=nil end
-  if (r.restored or r.trackedStock) and r.clearSince and now-r.clearSince>=30 then
-    pending[r.name],r.released,r.restored,r.clearSince=nil,nil,nil,nil
+  -- 处理器最终产物连续可核实且无同种任务，覆盖提交返回异常、丢失连接及旧存档。
+  if r.clearSince and now-r.clearSince>=30 then
+    pending[r.name],r.released,r.clearSince,r.absentAt=nil,nil,nil,nil
+    r.trackedStock,r.handle,r.waitSince=nil,nil,nil
     r.issue,r.detail,dirty=nil,nil,true
     notice=r.label..'连续核对无在制，已解除旧锁'
     return
   end
+  if r.handle or r.waitSince then return end
   local elapsed=now-r.absentAt
   if elapsed<5 then return end
-  if r.trackedStock and (r.stock>r.trackedStock or r.minimum>0 and r.stock>=r.minimum) then
+  if exact and r.trackedStock and (r.stock>r.trackedStock or r.minimum>0 and r.stock>=r.minimum) then
     pending[r.name],r.trackedStock,r.absentAt,r.released=nil,nil,nil,nil
     r.issue,r.detail,dirty='完成',nil,true
     notice=r.label..'已回流，名额已释放'
@@ -598,7 +605,7 @@ local function poll()
     ok,me=pcall(scan)
     if not ok then
       online=false
-      for _,r in ipairs(rules) do r.stock=nil; r.craft=false end
+      for _,r in ipairs(rules) do r.stock=nil; r.craft=false;r.absentAt=nil;r.clearSince=nil;r.external=nil end
       notice='订单完成后库存刷新失败，等待重新联网'
       writeConfig()
       return
@@ -617,7 +624,7 @@ local function poll()
         r.waitSince,pending[r.name],dirty=nil,nil,true
       elseif now-r.waitSince>=60 then
         r.waitSince=nil
-        notice=r.label..'未确认库存回流，请核对后解锁'
+        notice=r.label..'未确认回流，继续核对处理器'
       end
     end
     if r.stock>=r.minimum or not r.enabled or not running then resetRetry(r) end
@@ -898,7 +905,7 @@ local function draw()
     add(grow and '升限开' or '升限关',function()
       if increment<=0 or ceiling<=0 then notice='先设置每轮增量和封顶值';return end
       grow=not grow
-      if writeConfig() then notice=grow and '全部启用项达标后自动提高目标' or '自动升限已关闭' end
+      if writeConfig() then notice=grow and '仅前16种已启用原料达标后升限' or '自动升限已关闭' end
     end,grow and c.green or c.amber)
     add('增量 '..formatAmount(increment),function() edit={key='increment',text=''} end)
     add('封顶 '..formatAmount(ceiling),function() edit={key='ceiling',text=''} end)
