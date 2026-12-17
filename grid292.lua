@@ -77,7 +77,25 @@ local function sample(balance,t)
   rates[1],rates[2],rates[3]=at(0),at(6000),at(72000)
   return rates,(t-hist[first].t)/20
 end
+local units={"EU/t","ULV","LV","MV","HV","EV","IV","LuV","ZPM","UV","UHV","UEV","UIV","UMV","UXV","MAX","MAX+"}
+-- GTValues.V in GregTech 5.09.54.277, including the non-power-of-two MAX.
+local volts={1,8,32,128,512,2048,8192,32768,131072,524288,2097152,8388608,33554432,134217728,536870912,2147483640,8589934592}
+local unit=1
+local function switch(step)
+  unit=(unit-1+step)%#units+1
+end
 local function fmt(n)
+  if unit~=1 then
+    local v=tonumber(n)
+    if not v and type(n)=="string" then
+      v=tonumber((n:gsub("x10%^","e"):gsub("×10%^","e")))
+    end
+    if not v then return "--" end
+    local a=v/volts[unit]
+    if a==0 then return "0 A" end
+    if math.abs(a)<0.01 or math.abs(a)>=1e9 then return string.format("%.4g A",a) end
+    return string.format("%.2f A",a)
+  end
   if not n then return "--" end
   if type(n)=="string" then return n end
   if math.abs(n)<1e10 and n==math.floor(n) then return string.format("%.0f",n) end
@@ -150,7 +168,7 @@ local function draw()
   local function row(y,label,a,b,d,color)
     line(y,fit(label,15)..fit(a,col)..fit(b,col)..d,color)
   end
-  row(3,"电力  EU/t","当前","5 分钟平均","1 小时平均",muted)
+  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A","当前","5 分钟平均","1 小时平均",muted)
   local function power(i,label,k,color)
     row(i,label,fmt(x[k]),fmt(x["avg_"..k..".min5"]),fmt(x["avg_"..k..".hour1"]),color)
   end
@@ -176,7 +194,7 @@ local function draw()
     else line(10+i,i==1 and "暂无维度数据" or "",muted) end
   end
   line(h-1,"各维度共享服务器 TPS，折算值仅反映单维度负载",muted)
-  line(h,"[A/D] 翻页    [C] 切换电容    [R] 重扫    [Q] 退出",cyan,0x19344B)
+  line(h,"A/D 翻页  U UEV切换  B/V 换档  C 电容  R 重扫  Q 退出",cyan,0x19344B)
   return pages
 end
 local oldBg,oldFg=g.getBackground(),g.getForeground()
@@ -191,6 +209,9 @@ local ok,err=pcall(function()
         if code==16 or key==113 then return
         elseif code==30 or code==203 then page=page-1
         elseif code==32 or code==205 then page=page+1
+        elseif code==22 or key==117 then unit=unit==12 and 1 or 12
+        elseif code==47 or key==118 then switch(1)
+        elseif code==48 or key==98 then switch(-1)
         elseif code==19 then scanAt=0 cache={}
         elseif code==46 and #devices>1 then
           for i,a in ipairs(devices) do
@@ -199,7 +220,8 @@ local ok,err=pcall(function()
           sample(nil,0)
         end
       elseif e=="component_removed" or e=="component_added" then scanAt=0
-      elseif e=="touch" and key==h then page=page+1 end
+      elseif e=="touch" and code==3 then switch(1)
+      elseif e=="touch" and code==h then page=page+1 end
     until not e or pc.uptime()>=deadline
   end
 end)
