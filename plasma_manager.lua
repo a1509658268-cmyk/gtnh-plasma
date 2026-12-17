@@ -221,6 +221,7 @@ plasma.astraltitanium=星体钛等离子体
 plasma.celestialtungsten=天体钨等离子体
 plasma.runite=虚恩等离子体
 plasma.advancednitinol=高级镍钛诺等离子体
+molten.curium=熔融锔
 ]]
 local function init()
   local ids = {'helium','iron','calcium','niobium','radon','nickel','boron','sulfur',
@@ -762,10 +763,10 @@ local function draw()
   local used,held=occupancy()
   local known=online and snapshot
   put(39,1,'并行 '..(known and (used-held) or '?')..'/'..limit,used>=limit and c.amber or c.text,c.panel,width-60)
-  button(2,3,allCPUs and '全网计数' or '等离子计数',function()
+  button(2,3,allCPUs and '全网计数' or '目录计数',function()
     if running then notice='请先暂停自动，再切换计数范围';return end
     allCPUs=not allCPUs
-    if writeConfig() then notice=allCPUs and '计入全网所有合成任务' or '只计入识别到的等离子体任务和本机预留' end
+    if writeConfig() then notice=allCPUs and '计入全网所有合成任务' or '只计入目录内流体任务和本机预留' end
     nextPoll=0
   end,c.accent)
   if known then
@@ -786,7 +787,7 @@ local function draw()
     local x,w=col*span+2,span-2
     if not (start<4 and g>4) and view[4*g-3] then
       local hue=({0x78CCFF,0x58E3BD,0xFFCB70,0xD6A4FF})[g] or c.accent
-      put(x,4,(groups[g] or (filtered and '库存与样板' or '扩展等离子体'))..(g<=4 and '   /   累计 '..(g*4)..' 种' or ''),hue)
+      put(x,4,(groups[g] or (filtered and '库存与样板' or '其他流体'))..(g<=4 and '   /   累计 '..(g*4)..' 种' or ''),hue)
       for j=1,4 do
         local i=(g-1)*4+j
         local r=view[i]
