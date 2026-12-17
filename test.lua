@@ -75,7 +75,7 @@ local function run(code)
 end
 run([=[
 init();poll()
-assert(online and #rules==31 and rules[16].stock==3e12)
+assert(online and #rules==32 and rules[16].stock==3e12)
 assert(byName['plasma.lead'].label=='铅等离子体' and byName['plasma.lead'].craft)
 assert(not byName['plasma.helium_3'] and not byName['plasma.gold'] and byName['plasma.fermium'])
 assert(not rules[18].craft and not rules[17].enabled)
@@ -382,13 +382,13 @@ files['/home/plasma_manager.cfg']='plasma.lead\t98765\t1234\t1\t其他流体\n#p
 run([=[
 init()
 local r=byName['plasma.lead']
-assert(#rules==31 and r.label=='铅等离子体' and r.minimum==98765 and r.batch==1234 and r.enabled and r.priority==6)
+assert(#rules==32 and r.label=='铅等离子体' and r.minimum==98765 and r.batch==1234 and r.enabled and r.priority==6)
 assert(writeConfig())
 ]=])
 files['/home/plasma_manager.cfg']=files['/home/plasma_manager.cfg']..'plasma.gold\t100\t50\t1\t旧配置\n#pending=plasma.gold\n#priority=plasma.gold=9\n'
 run([=[
 init();poll()
-assert(#rules==31 and not byName['plasma.gold'] and not pending['plasma.gold'] and byName['plasma.lead'].batch==1234)
+assert(#rules==32 and not byName['plasma.gold'] and not pending['plasma.gold'] and byName['plasma.lead'].batch==1234)
 assert(writeConfig())
 ]=])
 assert(files['/home/plasma_manager.cfg']:find('plasma.gold\t100\t50\t1',1,true))
@@ -446,6 +446,29 @@ snapshot.busy={};reconcile(zinc,40);reconcile(zinc,69);assert(pending[zinc.name]
 reconcile(zinc,70);assert(not pending[zinc.name] and not zinc.enabled)
 ]=])
 print('PASS zinc unlock, CPU uncertainty, expansion fixed targets and automatic refill')
+files['/home/plasma_manager.cfg']=''
+run([=[
+init()
+local r=rules[32]
+assert(r.name=='molten.curium' and r.label=='熔融锔' and not r.index and not r.enabled)
+local sent=0
+me.getCpus=function()return {{busy=false}} end
+me.getFluidsInNetwork=function()return {
+  {name='molten.curium',size=239472,isCraftable=true},
+  {name='plasma.curium',size=999999,isCraftable=true}} end
+me.getCraftable=function(filter,kind)return {request=function(n)
+  assert(filter.name==r.name and kind=='fluid' and n==10000)
+  sent=sent+1;return {hasFailed=function()return false end,isComputing=function()return true end}
+end} end
+tick(9300,false);poll()
+assert(r.stock==239472 and r.craft and not byName['plasma.curium'])
+width,height,page=160,50,2;screen(width,height);draw()
+input('touch',122,26);assert(selected==r)
+r.enabled=true;r.minimum=250000;r.batch=10000
+running=true;grow=true;poll();poll()
+assert(sent==1 and pending[r.name] and r.minimum==250000)
+]=])
+print('PASS molten curium stock, page 2 selection and single fluid order')
 local installer=assert(io.open('install.lua')):read('*a')
 local cfg=files['/home/plasma_manager.cfg']
 local boot='/home/.shrc'
