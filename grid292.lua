@@ -31,7 +31,7 @@ local function parse(t)
       if not k then
         local label,value=s:match("^%s*(.-):%s*(.*)")
         if label then
-          local key=({["EU IN"]="eu_in",["EU OUT"]="eu_out",["Total wireless EU"]="wireless_eu",
+          local key=({["EU Stored"]="eu_stored",["EU IN"]="eu_in",["EU OUT"]="eu_out",["Total wireless EU"]="wireless_eu",
             ["Avg EU IN"]="avg_eu_in",["Avg EU OUT"]="avg_eu_out"})[label]
           if key and key:find("avg") then
             key=key..(value:find("5 minutes") and ".min5" or value:find("1 hour") and ".hour1" or ".sec")
@@ -40,8 +40,10 @@ local function parse(t)
         end
       end
       if k then
-        v=v:gsub("%s*%(.*",""):gsub("%s*EU.*",""):gsub("[,%s']","")
-        if k=="wireless_eu" then
+        v=v:match("^[^\\]*"):gsub("%s*%(.*",""):gsub("%s*EU.*",""):gsub("[,%s']","")
+        if k=="eu_stored" then
+          if v:match("^%d+$") then x.stored=v end
+        elseif k=="wireless_eu" then
           if v:match("^%d+$") then x.balance=v end
         elseif not x[k] then
           x[k]=tonumber(v) or v:match("^(%d.*)$")
@@ -51,31 +53,85 @@ local function parse(t)
   end
   if x.eu_out or x["avg_eu_out.min5"] or x.balance then return x end
 end
-local hist,first,last={},1,0
-local function sample(balance,t)
-  local rates={}
-  if not balance or (last>0 and t-hist[last].t>200) then hist,first,last={},1,0 end
-  if not balance then return rates,0 end
-  if last==0 or t>hist[last].t then
+-- LSС rebalances at 6000 ticks. Wireless hatches refill every 2000 ticks.
+-- Track transfer events separately from the 100-tick physical output estimate.
+local details,instant=false,false
+local bins,first,last,prev,wireSum,netSum,flow,mark,errCount,start
+local function reset()
+  bins,first,last,prev,wireSum,netSum,flow,mark,errCount,start={},1,0,nil,0,0,nil,nil,0,nil
+end
+reset()
+local function sample(x,t)
+  local r={}
+  local b=x and x.balance
+  local out=x and tonumber(x["avg_eu_out.sec"])
+  local input=x and tonumber(x["avg_eu_in.sec"])
+  if not b or not out then reset() return r,0 end
+  if prev and (t-prev.t>=100 or t<=prev.t) then reset() end
+  local now={t=t,b=b,out=out,input=input,stored=x.stored}
+  local function save()
     last=last+1
-    hist[last]={t=t,b=balance}
+    bins[last]={t=t,w=wireSum,n=netSum,bad=errCount}
   end
-  while first<last and hist[first+1].t<=t-72000 do
-    hist[first]=nil
+  if not prev then
+    prev,start=now,t
+    save()
+    return r,0
+  end
+  local dt=t-prev.t
+  local gain=diff(b,prev.b)
+  local drop=now.stored and prev.stored and diff(prev.stored,now.stored)
+  local rise=(out-prev.out)*100
+  local back=input and prev.input and (input-prev.input)*100 or 0
+  local transfer=0
+  if mark and t-mark.t>=100 then mark=nil end
+  -- A debit can mask a simultaneous upload. Check the capacitor drop too.
+  local function matches(step,delta)
+    return delta and delta>0 and step>0 and math.abs(step-delta)<=step*0.25+100
+  end
+  if not mark then
+    if rise>0 and (gain>0 or (gain<=0 and matches(rise,drop) and
+        (rise>prev.out*100 or (flow and math.abs(t-flow.t-6000)<60)))) then
+      transfer=rise
+      mark={t=t,base=prev.out}
+    elseif gain<0 and back>0 and drop and matches(back,-drop) and back<=-gain*1.01+100 then
+      transfer=-math.min(back,-gain)
+      mark={t=t}
+    end
+  end
+  -- Until the 100-tick spike expires, use the last clean wired reading.
+  local direct=mark and mark.base or out
+  local used=transfer-gain
+  if used<0 and used>=-100 and transfer>0 then used=0 end
+  if transfer~=0 or gain>0 then flow={amount=transfer,gain=gain,used=used,t=t} end
+  if used<0 then errCount=errCount+1 end
+  wireSum=wireSum+direct*dt
+  netSum=netSum+used
+  prev=now
+  -- Keep sparse checkpoints and both sides of each network event.
+  if t-bins[last].t>=100 or gain~=0 or transfer~=0 then save() end
+  while first<last and bins[first+1].t<=t-72000 do
+    bins[first]=nil
     first=first+1
   end
-  local function at(age)
-    local l,r=first,last-1
-    if r<l or t-hist[l].t<age then return end
+  local function window(age)
+    local cutoff=t-age
+    if cutoff<start then return end
+    local l,r=first,last
     while l<r do
       local mid=math.ceil((l+r)/2)
-      if hist[mid].t<=t-age then l=mid else r=mid-1 end
+      if bins[mid].t<=cutoff then l=mid else r=mid-1 end
     end
-    local old=hist[l]
-    return diff(old.b,balance)/(t-old.t)
+    local old,nextBin=bins[l],bins[l+1] or {w=wireSum,t=t}
+    local base=old.w+(nextBin.w-old.w)*(cutoff-old.t)/(nextBin.t-old.t)
+    local w=(wireSum-base)/age
+    if old.bad~=errCount then return {nil,w,nil} end
+    local n=(netSum-old.n)/age
+    return {w+n,w,n}
   end
-  rates[1],rates[2],rates[3]=at(0),at(6000),at(72000)
-  return rates,(t-hist[first].t)/20
+  r[1]=window(instant and dt or math.min(2000,t-start))
+  r[2],r[3]=window(6000),window(72000)
+  return r,(t-start)/20
 end
 local units={"EU/t","ULV","LV","MV","HV","EV","IV","LuV","ZPM","UV","UHV","UEV","UIV","UMV","UXV","MAX","MAX+"}
 -- GTValues.V in GregTech 5.09.54.277, including the non-power-of-two MAX.
@@ -210,7 +266,7 @@ local function scan()
   local old=addr
   addr=devices[1]
   for _,a in ipairs(devices) do if a==old then addr=a end end
-  if addr~=old then sample(nil,0) end
+  if addr~=old then reset() end
   scanAt=pc.uptime()+30
 end
 local bg,white,muted,cyan,green,gold,red=0x101924,0xEDF4FF,0x9FB2C8,0x54DAEF,0x69E5AC,0xFFCF70,0xFF897F
@@ -233,7 +289,7 @@ local page,rows=1,h-12
 local function draw()
   if pc.uptime()>=scanAt then scan() end
   local x=parse(call(addr,"getSensorInformation")) or {}
-  local r,age=sample(x.balance,math.floor(pc.uptime()*20+0.5))
+  local r,age=sample(x,math.floor(pc.uptime()*20+0.5))
   local ms=tonumber(call(card,"getOverallTickTime") or "")
   local dims=call(card,"getAllTickTimes")
   local list={}
@@ -255,16 +311,24 @@ local function draw()
   local function row(y,label,a,b,d,color)
     line(y,fit(label,15)..fit(a,col)..fit(b,col)..d,color)
   end
-  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A","当前","5 分钟平均","1 小时平均",muted)
-  local function power(i,label,k,color)
-    row(i,label,fmt(x[k]),fmt(x["avg_"..k..".min5"]),fmt(x["avg_"..k..".hour1"]),color)
+  row(3,unit==1 and "电力  EU/t" or units[unit].." 等效 A",instant and "当前" or "近100秒","5 分钟平均","1 小时平均",muted)
+  local function power(i,label,color)
+    local function value(j) return fmt(r[j] and r[j][i]) end
+    row(i+3,label,value(1),value(2),value(3),color)
   end
-  power(4,"电容输入","eu_in",green)
-  power(5,"电容输出","eu_out",white)
-  row(6,"无线净耗电",fmt(r[1]),fmt(r[2]),fmt(r[3]),gold)
+  if details then
+    line(4,"最近转账估算 (EU)    "..(flow and (flow.amount==0 and "未识别来源" or flow.amount>0 and "电容转入无线" or "无线回充电容") or "等待转账"),green)
+    line(5,flow and ("转入无线 "..fmt(flow.amount).."    余额变化 "..fmt(flow.gain)) or "尚未识别到转账",white)
+    line(6,flow and ("同期无线消耗 "..(flow.used>=0 and fmt(flow.used) or "无法拆分").." EU") or "按 T 返回耗电",gold)
+  else
+    power(1,"总耗电",green)
+    power(2,"电容直供",white)
+    power(3,"无线耗电",gold)
+  end
   line(7,x.balance and ("无线余额   "..x.balance.." EU") or
     (addr and "无线余额不可读，请检查电容主控和无线电网" or "用适配器紧贴超级电容主控，接入 OC 后按 R"),cyan)
-  line(8,string.format("无线正值为净支出，负值为净充入    已采集 %02d:%02d",math.floor(age/60),math.floor(age%60)),muted)
+  local hint=not r[1] and "等待采样" or not r[1][1] and "未识别充电" or not instant and age<100 and "未满100秒" or "估算"
+  line(8,string.format("%s   已采集 %02d:%02d   I 实时/均值  T 转账明细",hint,math.floor(age/60),math.floor(age%60)),muted)
   line(9,"维度负载    按每 tick 用时排序                 "..page.." / "..pages,cyan,0x19344B)
   line(10,fit("ID",10)..fit("维度",w-40)..fit("毫秒/t",14).."折算 TPS",muted)
   local budget=2
@@ -300,12 +364,14 @@ local ok,err=pcall(function()
         elseif code==22 or key==117 then unit=unit==12 and 1 or 12
         elseif code==47 or key==118 then switch(1)
         elseif code==48 or key==98 then switch(-1)
+        elseif code==23 then instant=not instant
+        elseif code==20 then details=not details
         elseif code==19 then scanAt=0 cache={}
         elseif code==46 and #devices>1 then
           for i,a in ipairs(devices) do
             if a==addr then addr=devices[i%#devices+1] break end
           end
-          sample(nil,0)
+          reset()
         end
       elseif e=="component_removed" or e=="component_added" then scanAt=0
       elseif e=="touch" and code==3 then switch(1)
