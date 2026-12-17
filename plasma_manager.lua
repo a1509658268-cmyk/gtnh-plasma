@@ -89,6 +89,7 @@ end
 
 local allCPUs=true
 local grow,increment,ceiling,nextRaise=false,10000000,1000000000,0
+local archived={}
 local function loadConfig()
   local path = CONFIG
   if not filesystem.exists(path) and filesystem.exists(path .. '.bak') then path = path .. '.bak' end
@@ -99,9 +100,9 @@ local function loadConfig()
   end
   for line in file:lines() do
     local n, p = line:match('^#priority=([%w_.: %-]+)=(%d+)$')
-    if n then priorities[n] = tonumber(p) end
+    if n and byName[n] then priorities[n] = tonumber(p) end
     local id = line:match('^#pending=([%w_.: %-]+)$')
-    if id then pending[id] = true end
+    if id and byName[id] then pending[id] = true end
     limit = math.min(64, math.max(1, tonumber(line:match('^#limit=(%d+)$')) or limit))
     if line=='#auto=1' then notice='已升级并行保护，自动暂停，请核对旧单' end
     if line=='#guardAuto=1' then notice='升级后已暂停，请核对旧单' end
@@ -115,7 +116,13 @@ local function loadConfig()
     if address then chosenAddress = address end
     local name, min, batch, enabled, label = line:match('^([^\t]+)\t(%d+)\t(%d+)\t([01])\t(.*)$')
     if name and not name:match('^exciteddt') and validId(name) and tonumber(min) <= MAX_AMOUNT and tonumber(batch) <= MAX_AMOUNT then
-      addRule(name, label ~= '' and label or name, tonumber(min), tonumber(batch), enabled == '1')
+      local r=byName[name]
+      if r then r.minimum,r.batch,r.enabled=tonumber(min),tonumber(batch),enabled=='1' end
+    end
+    -- 旧版非聚变配置仅原样保存，不恢复订单锁或参与计算。
+    local key=name or n or id
+    if key and not byName[key] and validId(key) then
+      archived[#archived+1]=line
     end
   end
   file:close()
@@ -140,6 +147,10 @@ local function saveConfig()
         if not ok then break end
       end
     end
+  end
+  for _,line in ipairs(archived) do
+    if not ok then break end
+    ok,err=file:write(line..'\n')
   end
   if ok then ok, err = file:flush() end
   local closeOk, _, closeErr = pcall(file.close, file)
@@ -193,139 +204,25 @@ local function parseAmount(input)
   return nil
 end
 local groups = {'一档基础','二档新增','三档新增','四档新增'}
--- 2.9.2 存档流体注册表，去除空和无效占位。扩展项不设置 index，避免扩大批量取消范围。
+-- GTNH 2.9.2 聚变配方的直接产物，扩展项不参与首页批量操作。
 local catalog=[[
-entangled_quarkgluonplasma=纠缠夸克胶子等离子体
-plasma.advancednitinol=高级镍钛诺等离子体
-plasma.aluminium=铝等离子体
-plasma.antimony=锑等离子体
-plasma.ardite=阿迪特等离子体
-plasma.argon=氩等离子体
-plasma.arsenic=砷等离子体
-plasma.astraltitanium=星体钛等离子体
-plasma.barium=钡等离子体
-plasma.bedrockium=基岩等离子体
-plasma.beryllium=铍等离子体
-plasma.bromine=溴等离子体
-plasma.cadmium=镉等离子体
-plasma.caesium=铯等离子体
-plasma.californium=锎等离子体
-plasma.carbon=碳等离子体
-plasma.celestialtungsten=天体钨等离子体
-plasma.cerium=铈等离子体
-plasma.chlorine=氯等离子体
-plasma.chromaticglass=彩色玻璃等离子体
-plasma.chrome=铬等离子体
-plasma.cobalt=钴等离子体
-plasma.copper=铜等离子体
-plasma.cosmicneutronium=宇宙中子态素等离子体
-plasma.creon=创律合金等离子体
-plasma.curium=锔等离子体
-plasma.desh=戴斯等离子体
-plasma.deuterium=氘等离子体
-plasma.draconium=龙等离子体
-plasma.draconiumawakened=觉醒龙等离子体
-plasma.dragonblood=龙血等离子体
-plasma.dysprosium=镝等离子体
-plasma.erbium=铒等离子体
-plasma.europium=铕等离子体
-plasma.fermium=镄等离子体
-plasma.flerovium_gt5u=第114号元素等离子体
-plasma.fluorine=氟等离子体
-plasma.force=力量等离子体
-plasma.francium_gt5u=钫等离子体
-plasma.gadolinium=钆等离子体
-plasma.gallium=镓等离子体
-plasma.germanium=锗等离子体
-plasma.gold=金等离子体
-plasma.hafnium=铪等离子体
-plasma.helium_3=氦-3等离子体
-plasma.holmium=钬等离子体
-plasma.hydrogen=氢等离子体
-plasma.hypogen=海珀珍等离子体
-plasma.ichorium=灵宝等离子体
-plasma.indium=铟等离子体
-plasma.infinity=无尽等离子体
-plasma.iodine=碘等离子体
-plasma.iridium=铱等离子体
-plasma.krypton=氪等离子体
-plasma.lanthanum=镧等离子体
 plasma.lead=铅等离子体
-plasma.lithium=锂等离子体
-plasma.lutetium=镥等离子体
-plasma.magic=魔力等离子体
-plasma.magnesium=镁等离子体
-plasma.manganese=锰等离子体
-plasma.mercury=汞等离子体
-plasma.meteoriciron=陨铁等离子体
-plasma.molybdenum=钼等离子体
-plasma.naquadah=硅岩等离子体
-plasma.naquadria=超能硅岩等离子体
-plasma.neodymium=钕等离子体
-plasma.neon=氖等离子体
-plasma.neptunium=镎等离子体
-plasma.neutronium=中子等离子体
-plasma.oriharukon=奥利哈钢等离子体
-plasma.osmium=锇等离子体
-plasma.palladium=钯等离子体
-plasma.phosphorus=磷等离子体
-plasma.platinum=铂等离子体
-plasma.plutonium=钚-239等离子体
-plasma.plutonium238=钚-238等离子体
-plasma.plutonium241=钚-241等离子体
-plasma.polonium=钋等离子体
-plasma.potassium=钾等离子体
-plasma.praseodymium=镨等离子体
-plasma.promethium=钷等离子体
-plasma.protactinium=镤等离子体
-plasma.radium=镭等离子体
-plasma.redstone=红石等离子体
-plasma.rhenium=铼等离子体
-plasma.rhodium=铑等离子体
-plasma.rhugnor=鲁格诺等离子体
-plasma.rubidium=铷等离子体
-plasma.runite=虚恩等离子体
-plasma.ruthenium=钌等离子体
-plasma.samarium=钐等离子体
-plasma.scandium=钪等离子体
-plasma.selenium=硒等离子体
-plasma.silicon=生硅等离子体
-plasma.sixphasedcopper=六相铜等离子体
-plasma.sodium=钠等离子体
-plasma.strontium=锶等离子体
-plasma.tantalum=钽等离子体
-plasma.technetium=锝等离子体
-plasma.tellurium=碲等离子体
-plasma.terbium=铽等离子体
-plasma.thallium=铊等离子体
 plasma.thorium=钍等离子体
-plasma.thorium232=钍-232等离子体
-plasma.thulium=铥等离子体
-plasma.tritanium=三钛等离子体
-plasma.tritium=氚等离子体
-plasma.tungsten=钨等离子体
-plasma.uranium=铀-238等离子体
-plasma.uranium232=铀-232等离子体
-plasma.uranium233=铀-233等离子体
-plasma.uranium235=铀-235等离子体
-plasma.vanadium=钒等离子体
+plasma.plutonium241=钚-241等离子体
+plasma.neon=氖等离子体
+plasma.krypton=氪等离子体
 plasma.xenon=氙等离子体
-plasma.ytterbium=镱等离子体
-plasma.yttrium=钇等离子体
-plasma.zirconium=锆等离子体
-quarkgluonplasma=简并夸克胶子等离子体
-redplasma=红色等离子体
-silane-nitrogen plasma mixture=硅烷-氮等离子混合物
+plasma.bromine=溴等离子体
+plasma.technetium=锝等离子体
+plasma.neptunium=镎等离子体
+plasma.fermium=镄等离子体
+plasma.force=力量等离子体
+plasma.astraltitanium=星体钛等离子体
+plasma.celestialtungsten=天体钨等离子体
+plasma.runite=虚恩等离子体
+plasma.advancednitinol=高级镍钛诺等离子体
 ]]
-local function extraLabel(id,label)
-  if label=='' or label=='其他流体' or label:find('[a-zA-Z]') then
-    return '扩展 '..id:gsub('^plasma%.','')
-  end
-  return label
-end
-
 local function init()
-  loadConfig()
   local ids = {'helium','iron','calcium','niobium','radon','nickel','boron','sulfur',
     'nitrogen','zinc','silver','titanium','americium','bismuth','oxygen','tin'}
   local labels = {'氦','铁','钙','铌','氡','镍','硼','硫','氮','锌','银','钛','镅','铋','氧','锡'}
@@ -339,15 +236,10 @@ local function init()
     local r=addRule(id,label)
     r.rank=rank
   end
-  table.sort(rules,function(a,b)
-    local x,y=a.index or a.rank or math.huge,b.index or b.rank or math.huge
-    if x~=y then return x<y end
-    return a.name < b.name
-  end)
+  loadConfig()
   for _,r in ipairs(rules) do
     r.restored=pending[r.name]
     r.priority = priorities[r.name] or 1
-    if not r.index and not r.rank then r.label=extraLabel(r.name,r.label) end
   end
   selected = rules[1]
 end
@@ -398,7 +290,7 @@ local function readJobs(me)
     if type(stack)~='table' or type(stack.name)~='string' or stack.name=='' then return false end
     jobs[stack.name]=true
     task.names[stack.name]=true
-    if byName[stack.name] or stack.name:lower():find('plasma',1,true) then task.plasma=true end
+    if byName[stack.name] then task.plasma=true end
     return true
   end
   local unknown,finals=0,{}
@@ -535,19 +427,14 @@ local function scan()
   local stocks={}
   for _,f in pairs(fluids) do
     assert(type(f.name)=='string')
-    local id,label=f.name,tostring(f.label or '')
-    if validId(id) and not id:match('^exciteddt') and (byName[id] or id:lower():find('plasma',1,true)
-        or label:find('等离子',1,true) or label:lower():find('plasma',1,true)) then
-      if not byName[id] then
-        addRule(id, extraLabel(id,label))
-        dirty=true
-      end
+    local id=f.name
+    if byName[id] then
       local amount=tonumber(f.size or f.amount)
       assert(amount and amount>=0 and stocks[id]==nil)
       stocks[id]={amount=amount,craft=f.isCraftable}
     end
   end
-  -- 扩展目录中缺行且未配置的流体仅在选中时补查，避免逐轮查询百余种。
+  -- 扩展目录中缺行且未配置的流体仅在选中时补查，减少无效调用。
   for _,r in ipairs(rules) do
     local f=stocks[r.name]
     r.stock=f and f.amount or 0
